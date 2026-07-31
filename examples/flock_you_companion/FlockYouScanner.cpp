@@ -1,0 +1,610 @@
+#include "FlockYouScanner.h"
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <cstring>
+#include <esp_attr.h>
+#include <esp_coexist.h>
+#include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+
+namespace FlockYouScanner
+{
+
+#define CHANNEL_DWELL_MS 250
+#define RSSI_MIN -95
+#define ALERT_COOLDOWN_MS 5000
+#define REDISCOVER_MS 30000
+#define MAX_DETECTIONS 200
+#define DEDUPE_SLOTS 8
+#define ALERT_QUEUE_SIZE 32
+
+// IE-signature fingerprint of the Flock camera Wi-Fi stack (LiteON module).
+// Comma-separated fragment list: non-vendor IEs by decimal tag id, vendor IEs
+// as "221:<hex payload prefix>". Drive-tested allowlist entry — an exact match
+// of this on top of an OUI hit is what qualifies as a real detection.
+static const char FLOCK_PROBE_IE_SIG_PRIMARY[] = "2,12,127,221:506f9a16030103,45,191,221:0050f208000000";
+static const char FLOCK_LITEON_IE_SIG_PREFIX[] = "221:506f9a16030103";
+#define IE_SSID 0
+#define IE_VENDOR 221
+#define PHANTOM_SKIP_CAP 16
+#define TLV_RESYNC_MAX 64
+
+// Flock cameras channel-hop across 2.4 GHz ch 1/6/11 at ~125 ms; a reversed
+// 11→6→1 walk with a 250 ms dwell gives ~2x hit chance per hop cycle.
+// (Field observation credited to nsm_barri in the upstream flock-you fork.)
+static const uint8_t HOP_CHANNELS[] = {11, 6, 1};
+static constexpr size_t HOP_COUNT = sizeof(HOP_CHANNELS) / sizeof(HOP_CHANNELS[0]);
+
+// Target vendor OUIs — Flock Safety, Raven, and related surveillance hardware.
+// Ported verbatim from colonelpanichacks/flock-you main.cpp. Extend by
+// appending here; do NOT re-order — matchOui is linear-scan and hot MACs
+// tend to cluster at the front for cache locality.
+static const char *TARGET_OUIS[] = {
+    "70:c9:4e", "3c:91:80", "d8:f3:bc", "80:30:49", "b8:35:32", "14:5a:fc", "74:4c:a1", "08:3a:88",
+    "9c:2f:9d", "c0:35:32", "94:08:53", "e4:aa:ea", "f4:6a:dd", "f8:a2:d6", "24:b2:b9", "00:f4:8d",
+    "d0:39:57", "e8:d0:fc", "e0:4f:43", "b8:1e:a4", "70:08:94", "58:8e:81", "ec:1b:bd", "3c:71:bf",
+    "58:00:e3", "90:35:ea", "5c:93:a2", "64:6e:69", "48:27:ea", "a4:cf:12", "82:6b:f2"};
+static constexpr size_t OUI_COUNT = sizeof(TARGET_OUIS) / sizeof(TARGET_OUIS[0]);
+
+static uint8_t ouiBytes[OUI_COUNT][3];
+static bool ouisCompiled = false;
+
+typedef struct {
+    uint8_t mac[6];
+    int8_t rssi;
+    uint8_t channel;
+} AlertEntry;
+
+static volatile AlertEntry alertQueue[ALERT_QUEUE_SIZE];
+static volatile size_t alertHead = 0;
+static volatile size_t alertTail = 0;
+static portMUX_TYPE queueMux = portMUX_INITIALIZER_UNLOCKED;
+
+typedef struct {
+    char mac[18];
+    int8_t rssi;
+    uint8_t channel;
+    uint32_t firstSeen;
+    uint32_t lastSeen;
+    uint16_t count;
+} FYDetection;
+
+static FYDetection detTable[MAX_DETECTIONS];
+static int detTableCount = 0;
+
+// Serial-rate-limit dedupe: suppresses repeat emit within ALERT_COOLDOWN_MS
+// for the same MAC. The detection table above still counts every hit.
+static struct {
+    char mac[18];
+    uint32_t ts;
+} dedupeTable[DEDUPE_SLOTS];
+static size_t dedupeIdx = 0;
+
+static bool active = false;
+static bool driverInitialized = false;
+static uint8_t chNow = HOP_CHANNELS[0];
+static size_t chIdx = 0;
+static uint32_t lastHop = 0;
+static DetectionSink sink = nullptr;
+
+typedef struct __attribute__((packed)) {
+    uint16_t frame_ctrl;
+    uint16_t duration;
+    uint8_t addr1[6];
+    uint8_t addr2[6];
+    uint8_t addr3[6];
+    uint16_t seq_ctrl;
+} MacHdr;
+
+static void compileOuis()
+{
+    if (ouisCompiled)
+        return;
+    for (size_t i = 0; i < OUI_COUNT; i++) {
+        const char *o = TARGET_OUIS[i];
+        ouiBytes[i][0] = (uint8_t)strtol(o, nullptr, 16);
+        ouiBytes[i][1] = (uint8_t)strtol(o + 3, nullptr, 16);
+        ouiBytes[i][2] = (uint8_t)strtol(o + 6, nullptr, 16);
+    }
+    ouisCompiled = true;
+}
+
+// Locally-administered (randomised) MACs have bit 1 of byte 0 set; fixed
+// infrastructure devices never use them, so a randomised MAC can't be a Flock
+// camera even if the low 3 bytes coincidentally match — skip immediately.
+static bool IRAM_ATTR matchOui(const uint8_t *mac)
+{
+    if (mac[0] & 0x02)
+        return false;
+    for (size_t i = 0; i < OUI_COUNT; i++) {
+        if (mac[0] == ouiBytes[i][0] && mac[1] == ouiBytes[i][1] && mac[2] == ouiBytes[i][2])
+            return true;
+    }
+    return false;
+}
+
+static void IRAM_ATTR enqueue(const uint8_t *mac, int8_t rssi, uint8_t ch)
+{
+    portENTER_CRITICAL_ISR(&queueMux);
+    size_t next = (alertHead + 1) % ALERT_QUEUE_SIZE;
+    if (next == alertTail) { // ring full — drop rather than block ISR
+        portEXIT_CRITICAL_ISR(&queueMux);
+        return;
+    }
+    AlertEntry *e = (AlertEntry *)&alertQueue[alertHead];
+    memcpy((void *)e->mac, mac, 6);
+    e->rssi = rssi;
+    e->channel = ch;
+    alertHead = next;
+    portEXIT_CRITICAL_ISR(&queueMux);
+}
+
+// Returns:
+//   1 = wildcard SSID IE found (tag 0, length 0) — the shape Flock cameras use
+//   0 = SSID IE found with non-zero length (directed probe — not a hit)
+//  -1 = no SSID IE at all — caller may retry with an FCS-stripped length
+static int IRAM_ATTR isWildcardProbeIE(const uint8_t *body, int len)
+{
+    if (!body || len < 2)
+        return -1;
+    while (len >= 2) {
+        uint8_t id = body[0];
+        uint8_t elen = body[1];
+        if ((int)elen + 2 > len)
+            break;
+        if (id == 0)
+            return (elen == 0) ? 1 : 0;
+        body += elen + 2;
+        len -= elen + 2;
+    }
+    return -1;
+}
+
+static void IRAM_ATTR hexNibbles(char *dst, const uint8_t *b, int n)
+{
+    static const char hd[] = "0123456789abcdef";
+    for (int i = 0; i < n; i++) {
+        dst[i * 2] = hd[b[i] >> 4];
+        dst[i * 2 + 1] = hd[b[i] & 0x0f];
+    }
+}
+
+// True when ies[pos] starts vendor IE 221 with OUI 50:6f:9a (LiteON / Flock
+// stack). Used to spot real IE boundaries inside corrupted/overflow TLV runs.
+static bool IRAM_ATTR liteonVendorAt(const uint8_t *ies, int len, int pos)
+{
+    return pos + 9 <= len && ies[pos] == IE_VENDOR && ies[pos + 1] == 7 && ies[pos + 2] == 0x50 && ies[pos + 3] == 0x6f &&
+           ies[pos + 4] == 0x9a;
+}
+
+// Scan up to 32 bytes past a bogus TLV header for a real LiteON vendor IE.
+// Signals phantom-overflow (driver length/FCS skew) vs. real end-of-frame.
+static bool IRAM_ATTR phantomLiteonAhead(const uint8_t *ies, int len, int pos)
+{
+    int end = pos + 2 + 32;
+    if (end > len - 1)
+        end = len - 1;
+    for (int j = pos + 2; j < end; j++) {
+        if (liteonVendorAt(ies, len, j))
+            return true;
+    }
+    return false;
+}
+
+// True when declared IE length extends past the buffer but the frame looks
+// like a phantom tag-64/len-128 overflow with LiteON payload still ahead.
+static bool IRAM_ATTR isPhantomOverflow(const uint8_t *ies, int len, uint8_t id, int elen, int i)
+{
+    if (i + 2 + elen <= len)
+        return false;
+    if (elen > 200)
+        return true;
+    return id == 64 && elen == 128 && phantomLiteonAhead(ies, len, i);
+}
+
+// Slide forward up to TLV_RESYNC_MAX bytes to find the next plausible IE
+// header (id + len that fits) after a parse failure.
+static int IRAM_ATTR tlvResync(const uint8_t *ies, int len, int start)
+{
+    int end = start + TLV_RESYNC_MAX;
+    if (end > len - 1)
+        end = len - 1;
+    for (int j = start; j < end; j++) {
+        int elen = (int)ies[j + 1];
+        if (elen <= 200 && j + 2 + elen <= len)
+            return j;
+    }
+    return -1;
+}
+
+static bool IRAM_ATTR sigAppend(char *out, size_t cap, size_t *pos, const char *part)
+{
+    size_t plen = strlen(part);
+    if (*pos != 0) {
+        if (*pos + 1 >= cap)
+            return false;
+        out[(*pos)++] = ',';
+    }
+    if (*pos + plen >= cap)
+        return false;
+    memcpy(out + *pos, part, plen);
+    *pos += plen;
+    out[*pos] = '\0';
+    return true;
+}
+
+static bool IRAM_ATTR sigAppendTag(char *out, size_t cap, size_t *pos, uint8_t id)
+{
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%u", (unsigned)id);
+    return sigAppend(out, cap, pos, buf);
+}
+
+static bool IRAM_ATTR sigAppendVendor(char *out, size_t cap, size_t *pos, const uint8_t *body, int elen)
+{
+    char buf[24];
+    int take = elen < 8 ? elen : 8;
+    buf[0] = '2';
+    buf[1] = '2';
+    buf[2] = '1';
+    buf[3] = ':';
+    hexNibbles(buf + 4, body, take);
+    buf[4 + take * 2] = '\0';
+    return sigAppend(out, cap, pos, buf);
+}
+
+// Walk 802.11 IE TLVs and build a comma-separated fingerprint: skip SSID (tag
+// 0), encode vendor 221 payloads, otherwise record tag numbers. Handles
+// phantom overflows + resync. *complete set when every byte was consumed.
+static bool IRAM_ATTR buildSigFromIes(const uint8_t *ies, int len, char *out, size_t cap, bool *complete)
+{
+    if (!ies || len < 2 || !out || cap < 2)
+        return false;
+    size_t pos = 0;
+    out[0] = '\0';
+    int i = 0;
+    uint8_t phantomSkips = 0;
+    while (i + 2 <= len) {
+        uint8_t id = ies[i];
+        int elen = (int)ies[i + 1];
+        if (i + 2 + elen > len) {
+            if (phantomSkips < PHANTOM_SKIP_CAP && isPhantomOverflow(ies, len, id, elen, i)) {
+                phantomSkips++;
+                i += 2;
+                continue;
+            }
+            int j = tlvResync(ies, len, i);
+            if (j > i) {
+                i = j;
+                continue;
+            }
+            return false;
+        }
+        i += 2;
+        if (id == IE_SSID) {
+            if (elen == 0) {
+                while (i + 2 <= len && ies[i] == 0 && ies[i + 1] == 0)
+                    i += 2;
+            } else {
+                i += elen;
+            }
+            continue;
+        }
+        if (id == IE_VENDOR && elen >= 4) {
+            if (!sigAppendVendor(out, cap, &pos, ies + i, elen))
+                return false;
+        } else {
+            if (!sigAppendTag(out, cap, &pos, id))
+                return false;
+        }
+        i += elen;
+    }
+    if (complete)
+        *complete = (i == len);
+    return pos > 0;
+}
+
+// Normalize signature to "2,12,127,<rest from LiteON anchor>" when the LiteON
+// vendor prefix is present but leading tags were truncated by parse skew.
+static void IRAM_ATTR canonicalizeSig(char *sig, size_t cap)
+{
+    if (!sig || cap < 8)
+        return;
+    if (strncmp(sig, "2,12,127,", 9) == 0 && strstr(sig, FLOCK_LITEON_IE_SIG_PREFIX) != nullptr)
+        return;
+    const char *anchor = strstr(sig, FLOCK_LITEON_IE_SIG_PREFIX);
+    if (!anchor)
+        return;
+    char tmp[128];
+    int n = snprintf(tmp, sizeof(tmp), "2,12,127,%s", anchor);
+    if (n > 0 && (size_t)n < cap)
+        memcpy(sig, tmp, (size_t)n + 1);
+}
+
+static bool IRAM_ATTR pickBetterSig(const char *a, bool aComplete, const char *b, bool bComplete, char *out, size_t cap)
+{
+    if (!a[0] && !b[0])
+        return false;
+    if (a[0] && !b[0]) {
+        strncpy(out, a, cap - 1);
+        out[cap - 1] = '\0';
+        return true;
+    }
+    if (!a[0] && b[0]) {
+        strncpy(out, b, cap - 1);
+        out[cap - 1] = '\0';
+        return true;
+    }
+    const char *pick = a;
+    if (aComplete && !bComplete)
+        pick = a;
+    else if (!aComplete && bComplete)
+        pick = b;
+    else if (strlen(b) > strlen(a))
+        pick = b;
+    strncpy(out, pick, cap - 1);
+    out[cap - 1] = '\0';
+    return true;
+}
+
+// Build fingerprint from full body AND from body+2 (skip leading empty SSID IE
+// pair), merge, canonicalize, write to out.
+static bool IRAM_ATTR buildSigFromProbeBody(const uint8_t *body, int bodyLen, char *out, size_t cap)
+{
+    if (!body || bodyLen < 2 || !out || cap < 16)
+        return false;
+    char sigA[128] = {0};
+    char sigB[128] = {0};
+    bool completeA = false, completeB = false;
+    bool okA = buildSigFromIes(body, bodyLen, sigA, sizeof(sigA), &completeA);
+    bool okB = false;
+    if (bodyLen >= 2 && body[0] == 0 && body[1] == 0) {
+        okB = buildSigFromIes(body + 2, bodyLen - 2, sigB, sizeof(sigB), &completeB);
+    }
+    char merged[128] = {0};
+    if (!pickBetterSig(okA ? sigA : "", completeA, okB ? sigB : "", completeB, merged, sizeof(merged)))
+        return false;
+    canonicalizeSig(merged, sizeof(merged));
+    strncpy(out, merged, cap - 1);
+    out[cap - 1] = '\0';
+    return out[0] != '\0';
+}
+
+static bool IRAM_ATTR sigMatchesFlockPrimary(const char *sig)
+{
+    return sig && strcmp(sig, FLOCK_PROBE_IE_SIG_PRIMARY) == 0;
+}
+
+// Full pipeline: two attempts (raw body length + FCS-stripped) to survive
+// the driver's occasional 4-byte-trailer skew.
+static bool IRAM_ATTR probeBodyMatchesFlockPrimary(const uint8_t *body, int bodyLen)
+{
+    char ieSig[128];
+    if (buildSigFromProbeBody(body, bodyLen, ieSig, sizeof(ieSig)) && sigMatchesFlockPrimary(ieSig))
+        return true;
+    if (bodyLen > 4 && buildSigFromProbeBody(body, bodyLen - 4, ieSig, sizeof(ieSig)) && sigMatchesFlockPrimary(ieSig))
+        return true;
+    return false;
+}
+
+static void IRAM_ATTR sniffCb(void *buf, wifi_promiscuous_pkt_type_t type)
+{
+    if (!buf || !active)
+        return;
+    // Probe requests are management frames; the IE-sig gate is probe-req only.
+    if (type != WIFI_PKT_MGMT)
+        return;
+    wifi_promiscuous_pkt_t *pkt = (wifi_promiscuous_pkt_t *)buf;
+    if (pkt->rx_ctrl.sig_len < sizeof(MacHdr))
+        return;
+    MacHdr *hdr = (MacHdr *)pkt->payload;
+    int8_t rssi = pkt->rx_ctrl.rssi;
+    if (rssi < RSSI_MIN)
+        return;
+    if (!matchOui(hdr->addr2))
+        return;
+
+    uint8_t fc0 = hdr->frame_ctrl & 0xFF;
+    uint8_t ftype = (fc0 >> 2) & 0x03;
+    uint8_t subtype = (fc0 >> 4) & 0x0F;
+    if (ftype != 0 || subtype != 4) // not a probe request
+        return;
+
+    int sigLen = (int)pkt->rx_ctrl.sig_len;
+    int bodyLen = sigLen - (int)sizeof(MacHdr);
+    if (bodyLen <= 0)
+        return;
+    const uint8_t *body = pkt->payload + sizeof(MacHdr);
+
+    int r = isWildcardProbeIE(body, bodyLen);
+    // FCS-trailer retry: only when the first parse found NO SSID IE at all
+    // (-1). A found-but-nonzero-length SSID (0) is a directed probe — don't
+    // retry, that would misclassify.
+    if (r == -1 && bodyLen > 4)
+        r = isWildcardProbeIE(body, bodyLen - 4);
+    if (r != 1)
+        return;
+
+    if (!probeBodyMatchesFlockPrimary(body, bodyLen))
+        return;
+
+    uint8_t ch = (uint8_t)pkt->rx_ctrl.channel;
+    enqueue(hdr->addr2, rssi, ch);
+}
+
+// isNewMac == true when the MAC is either brand new to this session OR has been
+// silent for more than REDISCOVER_MS (drove away and came back). Callers use
+// this to fire the ascending detection chirp only on genuinely new sightings.
+static int updateDetectionTable(const char *mac, int8_t rssi, uint8_t ch, uint32_t now, bool *isNewMac)
+{
+    for (int i = 0; i < detTableCount; i++) {
+        if (strcasecmp(detTable[i].mac, mac) == 0) {
+            bool rediscover = (now - detTable[i].lastSeen) > REDISCOVER_MS;
+            if (detTable[i].count < 0xFFFF)
+                detTable[i].count++;
+            detTable[i].lastSeen = now;
+            detTable[i].rssi = rssi;
+            detTable[i].channel = ch;
+            if (isNewMac)
+                *isNewMac = rediscover;
+            return i;
+        }
+    }
+    if (detTableCount >= MAX_DETECTIONS) {
+        if (isNewMac)
+            *isNewMac = false;
+        return -1;
+    }
+    FYDetection &d = detTable[detTableCount];
+    strlcpy(d.mac, mac, sizeof(d.mac));
+    d.rssi = rssi;
+    d.channel = ch;
+    d.firstSeen = now;
+    d.lastSeen = now;
+    d.count = 1;
+    detTableCount++;
+    if (isNewMac)
+        *isNewMac = true;
+    return detTableCount - 1;
+}
+
+static bool suppressDup(const char *mac, uint32_t now)
+{
+    for (size_t i = 0; i < DEDUPE_SLOTS; i++) {
+        if (strcmp(dedupeTable[i].mac, mac) == 0) {
+            if ((now - dedupeTable[i].ts) < ALERT_COOLDOWN_MS)
+                return true;
+            dedupeTable[i].ts = now;
+            return false;
+        }
+    }
+    strlcpy(dedupeTable[dedupeIdx].mac, mac, sizeof(dedupeTable[0].mac));
+    dedupeTable[dedupeIdx].ts = now;
+    dedupeIdx = (dedupeIdx + 1) % DEDUPE_SLOTS;
+    return false;
+}
+
+static void hopChannelIfDue(uint32_t now)
+{
+    if ((now - lastHop) < CHANNEL_DWELL_MS)
+        return;
+    chIdx = (chIdx + 1) % HOP_COUNT;
+    chNow = HOP_CHANNELS[chIdx];
+    esp_wifi_set_channel(chNow, WIFI_SECOND_CHAN_NONE);
+    lastHop = now;
+}
+
+static void drainAlerts(uint32_t now)
+{
+    while (true) {
+        AlertEntry e;
+        portENTER_CRITICAL(&queueMux);
+        if (alertTail == alertHead) {
+            portEXIT_CRITICAL(&queueMux);
+            break;
+        }
+        memcpy(&e, (const void *)&alertQueue[alertTail], sizeof(AlertEntry));
+        alertTail = (alertTail + 1) % ALERT_QUEUE_SIZE;
+        portEXIT_CRITICAL(&queueMux);
+
+        char macStr[18];
+        snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x", e.mac[0], e.mac[1], e.mac[2], e.mac[3], e.mac[4],
+                 e.mac[5]);
+
+        bool isNew = false;
+        int idx = updateDetectionTable(macStr, e.rssi, e.channel, now, &isNew);
+
+        if (suppressDup(macStr, now))
+            continue;
+
+        if (sink) {
+            Detection d;
+            strlcpy(d.mac, macStr, sizeof(d.mac));
+            d.rssi = e.rssi;
+            d.channel = e.channel;
+            d.count = (idx >= 0) ? detTable[idx].count : 1;
+            d.isNewMac = isNew;
+            sink(d);
+        }
+    }
+}
+
+bool start(DetectionSink cb)
+{
+    if (active)
+        return true;
+    sink = cb;
+    compileOuis();
+    memset((void *)dedupeTable, 0, sizeof(dedupeTable));
+
+    if (!driverInitialized) {
+        WiFi.mode(WIFI_MODE_NULL);
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        if (esp_wifi_init(&cfg) != ESP_OK)
+            return false;
+        esp_wifi_set_storage(WIFI_STORAGE_RAM);
+        esp_wifi_set_mode(WIFI_MODE_NULL);
+        if (esp_wifi_start() != ESP_OK) {
+            esp_wifi_deinit();
+            return false;
+        }
+        driverInitialized = true;
+    }
+
+    chIdx = 0;
+    chNow = HOP_CHANNELS[0];
+    esp_wifi_set_channel(chNow, WIFI_SECOND_CHAN_NONE);
+    lastHop = millis();
+
+    wifi_promiscuous_filter_t filt = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT};
+    esp_wifi_set_promiscuous_filter(&filt);
+    esp_wifi_set_promiscuous_rx_cb(&sniffCb);
+    if (esp_wifi_set_promiscuous(true) != ESP_OK)
+        return false;
+
+    // Bias coex toward BT so BLE advertising / active connections aren't
+    // starved by our continuous-RX promiscuous load. Costs some captured
+    // Flock probe frames but keeps the phone-app connection alive.
+    esp_coex_preference_set(ESP_COEX_PREFER_BT);
+
+    active = true;
+    return true;
+}
+
+void stop()
+{
+    if (!active)
+        return;
+    esp_wifi_set_promiscuous(false);
+    // Restore default coex balancing now that we're not hammering the radio.
+    esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+    active = false;
+    sink = nullptr;
+    // Driver stays initialized so re-start is fast; full release requires reboot.
+}
+
+void tick(uint32_t now)
+{
+    if (!active)
+        return;
+    hopChannelIfDue(now);
+    drainAlerts(now);
+}
+
+bool isRunning()
+{
+    return active;
+}
+
+size_t detectionCount()
+{
+    return (size_t)detTableCount;
+}
+
+uint8_t currentChannel()
+{
+    return chNow;
+}
+
+} // namespace FlockYouScanner
