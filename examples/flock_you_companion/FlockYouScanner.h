@@ -9,8 +9,9 @@
  * Owns the ESP32-S3 Wi-Fi driver in WIFI_MODE_NULL + promiscuous mode for
  * the duration of a scanning session. Meshcore's LoRa mesh and BLE both run
  * on other radios/peripherals and are unaffected; only the 2.4 GHz Wi-Fi
- * radio is claimed. When start() is called the driver initialises coex
- * biased toward BT so an existing BLE companion connection stays alive.
+ * radio is claimed. Coex arbitration is caller-driven via CoexBias — pass
+ * PreferBT when BLE is up (protects the phone-companion connection),
+ * PreferWifi when BLE is off (maximises probe capture).
  *
  * ISR-side hot path lives in IRAM; alerts land in a lock-free ring drained
  * from tick() at loop rate.
@@ -28,11 +29,21 @@ struct Detection {
 
 using DetectionSink = void (*)(const Detection &);
 
-bool start(DetectionSink sink);
+enum class CoexBias {
+    PreferBT,     // protect BLE link (adv or connected)
+    PreferWifi,   // maximise scanner throughput when BLE is off
+};
+
+// If already running, start() internally stops first (clean re-arm with the
+// new sink and dedupe/detection state cleared) before re-initialising.
+bool start(DetectionSink sink, CoexBias initial_bias);
 void stop();
 void tick(uint32_t now_ms);
 bool isRunning();
 size_t detectionCount();
 uint8_t currentChannel();
+
+// Runtime coex adjustment. No-op if scanner isn't active.
+void setCoexBias(CoexBias bias);
 
 } // namespace FlockYouScanner

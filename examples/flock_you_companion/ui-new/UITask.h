@@ -21,6 +21,9 @@
 
 #include "../AbstractUITask.h"
 #include "../NodePrefs.h"
+#ifdef ESP32
+  #include "../FlockYouScanner.h"
+#endif
 
 class UITask : public AbstractUITask {
   DisplayDriver* _display;
@@ -46,10 +49,18 @@ class UITask : public AbstractUITask {
 
 #ifdef EXP_PIN_LED
   // One-shot LED burst state for FlockYou new-MAC detections. 250ms on/off
-  // pattern for 1s, then LED returns to idle (OFF).
+  // pattern for 1s, then LED returns to idle (OFF). Bool flag rather than a
+  // sentinel timestamp so millis()=0 (rollover) doesn't look like "idle".
+  bool _flock_led_active = false;
   unsigned long _flock_led_end_ms = 0;
   unsigned long _flock_led_next_toggle = 0;
   bool _flock_led_on = false;
+#endif
+
+#ifdef ESP32
+  // Last coex bias we pushed to the FlockYou scanner. Polled from loop();
+  // pushed to the scanner on any transition.
+  FlockYouScanner::CoexBias _flock_coex_bias = FlockYouScanner::CoexBias::PreferBT;
 #endif
 
 #ifdef PIN_USER_BTN_ANA
@@ -101,6 +112,14 @@ public:
   // Called from the FlockYou detection sink on a new-MAC hit. Chirps buzzer,
   // fires 1s LED burst, and forces an E-Ink refresh so the count updates.
   void flockDetected();
+  // Standalone 1s LED burst (250ms on/off). Used for scanner start/stop
+  // events; also invoked internally by flockDetected().
+  void flockLedBurst();
+#ifdef ESP32
+  // Seed the coex-bias poller with the bias the caller just pushed to the
+  // scanner, so we don't immediately re-push it on the next loop().
+  void notedFlockCoexBias(FlockYouScanner::CoexBias bias) { _flock_coex_bias = bias; }
+#endif
 
 
   // from AbstractUITask

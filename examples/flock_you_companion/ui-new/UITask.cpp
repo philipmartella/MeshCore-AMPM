@@ -6,9 +6,7 @@
   #include <WiFi.h>
 #endif
 #ifdef ESP32
-  #include "../FlockYouScanner.h"
-  // Defined in MyMesh.cpp; shared so the "!fy" command path and this UI page
-  // route detections through the same MESH_DEBUG_PRINTLN sink.
+  // Defined in MyMesh.cpp; shared sink for the UI toggle path.
   extern void onFlockYouDetection(const FlockYouScanner::Detection &d);
 #endif
 
@@ -490,10 +488,16 @@ public:
     if (c == KEY_ENTER && _page == HomePage::FLOCKYOU) {
       if (FlockYouScanner::isRunning()) {
         FlockYouScanner::stop();
+        _task->flockLedBurst();
         _task->showAlert("FlockYou: OFF", 800);
       } else {
-        if (FlockYouScanner::start(&onFlockYouDetection)) {
+        FlockYouScanner::CoexBias bias = _task->isSerialEnabled()
+            ? FlockYouScanner::CoexBias::PreferBT
+            : FlockYouScanner::CoexBias::PreferWifi;
+        if (FlockYouScanner::start(&onFlockYouDetection, bias)) {
+          _task->notedFlockCoexBias(bias);   // seed poller so we don't re-set on first tick
           _task->notify(UIEventType::ack);
+          _task->flockLedBurst();
           _task->showAlert("FlockYou: SCANNING", 800);
         } else {
           _task->showAlert("FlockYou start FAIL", 1000);
@@ -730,15 +734,16 @@ void UITask::setCurrScreen(UIScreen* c) {
 
 void UITask::flockLedBurstTick() {
 #ifdef EXP_PIN_LED
-  if (_flock_led_end_ms == 0) return;
+  if (!_flock_led_active) return;
   unsigned long now = millis();
-  if (now >= _flock_led_end_ms) {
+  // Signed diff comparisons are wrap-safe across millis() rollover.
+  if ((int32_t)(now - _flock_led_end_ms) >= 0) {
     expander.digitalWrite(EXP_PIN_LED, LOW);
-    _flock_led_end_ms = 0;
+    _flock_led_active = false;
     _flock_led_on = false;
     return;
   }
-  if (now >= _flock_led_next_toggle) {
+  if ((int32_t)(now - _flock_led_next_toggle) >= 0) {
     _flock_led_on = !_flock_led_on;
     expander.digitalWrite(EXP_PIN_LED, _flock_led_on ? HIGH : LOW);
     _flock_led_next_toggle = now + 250;
@@ -746,14 +751,19 @@ void UITask::flockLedBurstTick() {
 #endif
 }
 
-void UITask::flockDetected() {
-  notify(UIEventType::flockDetect);
+void UITask::flockLedBurst() {
 #ifdef EXP_PIN_LED
   unsigned long now = millis();
   _flock_led_end_ms = now + 1000;
   _flock_led_next_toggle = now;   // toggle immediately (starts ON)
   _flock_led_on = false;          // burst tick will flip to true
+  _flock_led_active = true;
 #endif
+}
+
+void UITask::flockDetected() {
+  notify(UIEventType::flockDetect);
+  flockLedBurst();
   _next_refresh = 0;              // refresh FlockYou page immediately if visible
 }
 
@@ -864,6 +874,21 @@ void UITask::loop() {
 
   userLedHandler();
   flockLedBurstTick();
+
+#ifdef ESP32
+  // Poll BT state and push transitions to the scanner's coex bias. Cheap:
+  // one compare per loop when scanner is idle, one esp_coex call on
+  // transition. Only matters while scanner is running.
+  if (FlockYouScanner::isRunning()) {
+    FlockYouScanner::CoexBias bias = isSerialEnabled()
+        ? FlockYouScanner::CoexBias::PreferBT
+        : FlockYouScanner::CoexBias::PreferWifi;
+    if (bias != _flock_coex_bias) {
+      FlockYouScanner::setCoexBias(bias);
+      _flock_coex_bias = bias;
+    }
+  }
+#endif
 
 #ifdef PIN_BUZZER
   if (buzzer.isPlaying())  buzzer.loop();

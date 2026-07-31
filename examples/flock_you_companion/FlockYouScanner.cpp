@@ -5,7 +5,6 @@
 #include <cstring>
 #include <esp_attr.h>
 #include <esp_coexist.h>
-#include <esp_heap_caps.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 
@@ -237,8 +236,15 @@ static bool IRAM_ATTR sigAppend(char *out, size_t cap, size_t *pos, const char *
 
 static bool IRAM_ATTR sigAppendTag(char *out, size_t cap, size_t *pos, uint8_t id)
 {
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%u", (unsigned)id);
+    // Inline uint→decimal avoids pulling snprintf (in flash) from an
+    // IRAM path. Cache-disable windows (OTA, SPI bg ops) would otherwise
+    // stall the WiFi RX task.
+    char buf[4];   // "255\0"
+    int n = 0;
+    if (id >= 100) { buf[n++] = '0' + (id / 100); id %= 100; }
+    if (id >= 10 || n > 0) { buf[n++] = '0' + (id / 10); id %= 10; }
+    buf[n++] = '0' + id;
+    buf[n] = '\0';
     return sigAppend(out, cap, pos, buf);
 }
 
@@ -308,19 +314,27 @@ static bool IRAM_ATTR buildSigFromIes(const uint8_t *ies, int len, char *out, si
 
 // Normalize signature to "2,12,127,<rest from LiteON anchor>" when the LiteON
 // vendor prefix is present but leading tags were truncated by parse skew.
+// Uses memcpy instead of snprintf so the IRAM path doesn't touch flash.
 static void IRAM_ATTR canonicalizeSig(char *sig, size_t cap)
 {
-    if (!sig || cap < 8)
+    if (!sig || cap < 10)
         return;
-    if (strncmp(sig, "2,12,127,", 9) == 0 && strstr(sig, FLOCK_LITEON_IE_SIG_PREFIX) != nullptr)
+    static const char kPrefix[] = "2,12,127,";
+    const size_t kPrefixLen = sizeof(kPrefix) - 1;   // 9
+    if (strncmp(sig, kPrefix, kPrefixLen) == 0 && strstr(sig, FLOCK_LITEON_IE_SIG_PREFIX) != nullptr)
         return;
     const char *anchor = strstr(sig, FLOCK_LITEON_IE_SIG_PREFIX);
     if (!anchor)
         return;
-    char tmp[128];
-    int n = snprintf(tmp, sizeof(tmp), "2,12,127,%s", anchor);
-    if (n > 0 && (size_t)n < cap)
-        memcpy(sig, tmp, (size_t)n + 1);
+    size_t anchorLen = strlen(anchor);
+    if (kPrefixLen + anchorLen + 1 > cap)
+        return;
+    char tmp[64];   // longer than any legal signature we accept
+    if (kPrefixLen + anchorLen + 1 > sizeof(tmp))
+        return;
+    memcpy(tmp, kPrefix, kPrefixLen);
+    memcpy(tmp + kPrefixLen, anchor, anchorLen + 1); // includes NUL
+    memcpy(sig, tmp, kPrefixLen + anchorLen + 1);
 }
 
 static bool IRAM_ATTR pickBetterSig(const char *a, bool aComplete, const char *b, bool bComplete, char *out, size_t cap)
@@ -350,20 +364,21 @@ static bool IRAM_ATTR pickBetterSig(const char *a, bool aComplete, const char *b
 }
 
 // Build fingerprint from full body AND from body+2 (skip leading empty SSID IE
-// pair), merge, canonicalize, write to out.
+// pair), merge, canonicalize, write to out. Buffer sizes are tight (target
+// signature is 53 chars) because the WiFi RX task stack is only ~3 KB.
 static bool IRAM_ATTR buildSigFromProbeBody(const uint8_t *body, int bodyLen, char *out, size_t cap)
 {
     if (!body || bodyLen < 2 || !out || cap < 16)
         return false;
-    char sigA[128] = {0};
-    char sigB[128] = {0};
+    char sigA[64] = {0};
+    char sigB[64] = {0};
     bool completeA = false, completeB = false;
     bool okA = buildSigFromIes(body, bodyLen, sigA, sizeof(sigA), &completeA);
     bool okB = false;
     if (bodyLen >= 2 && body[0] == 0 && body[1] == 0) {
         okB = buildSigFromIes(body + 2, bodyLen - 2, sigB, sizeof(sigB), &completeB);
     }
-    char merged[128] = {0};
+    char merged[64] = {0};
     if (!pickBetterSig(okA ? sigA : "", completeA, okB ? sigB : "", completeB, merged, sizeof(merged)))
         return false;
     canonicalizeSig(merged, sizeof(merged));
@@ -381,7 +396,7 @@ static bool IRAM_ATTR sigMatchesFlockPrimary(const char *sig)
 // the driver's occasional 4-byte-trailer skew.
 static bool IRAM_ATTR probeBodyMatchesFlockPrimary(const uint8_t *body, int bodyLen)
 {
-    char ieSig[128];
+    char ieSig[64];
     if (buildSigFromProbeBody(body, bodyLen, ieSig, sizeof(ieSig)) && sigMatchesFlockPrimary(ieSig))
         return true;
     if (bodyLen > 4 && buildSigFromProbeBody(body, bodyLen - 4, ieSig, sizeof(ieSig)) && sigMatchesFlockPrimary(ieSig))
@@ -531,23 +546,31 @@ static void drainAlerts(uint32_t now)
     }
 }
 
-bool start(DetectionSink cb)
+static esp_coex_prefer_t coexBiasToPref(CoexBias b)
 {
-    if (active)
-        return true;
+    return b == CoexBias::PreferBT ? ESP_COEX_PREFER_BT : ESP_COEX_PREFER_WIFI;
+}
+
+bool start(DetectionSink cb, CoexBias initial_bias)
+{
+    // Clean re-arm if called while already running: caller may pass a new
+    // sink or want dedupe/detection state cleared.
+    if (active) stop();
+
     sink = cb;
     compileOuis();
+    // Reset ALL per-session state — leaving dedupeTable/detTable/alertQueue
+    // populated across sessions would fire stale alerts on the next start().
     memset((void *)dedupeTable, 0, sizeof(dedupeTable));
+    memset(detTable, 0, sizeof(detTable));
+    detTableCount = 0;
+    dedupeIdx = 0;
+    portENTER_CRITICAL(&queueMux);
+    alertHead = alertTail = 0;
+    portEXIT_CRITICAL(&queueMux);
 
     if (!driverInitialized) {
-        Serial.printf("[flockyou] start: heap free=%u internal=%u largest=%u\n",
-                      (unsigned)ESP.getFreeHeap(),
-                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         WiFi.mode(WIFI_MODE_NULL);
-        // Bias coex toward BT BEFORE wifi_init so the driver's internal buffer
-        // sizing sees the "BT preferred" hint and doesn't try to grab as much.
-        esp_coex_preference_set(ESP_COEX_PREFER_BT);
         wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
         // Shrink RX pool: promiscuous mode drops most frames anyway and we
         // don't need deep queues. Defaults (10 static / 32 dynamic) starve
@@ -576,8 +599,6 @@ bool start(DetectionSink cb)
             return false;
         }
         driverInitialized = true;
-        Serial.printf("[flockyou] wifi driver up, heap now=%u\n",
-                      (unsigned)ESP.getFreeHeap());
     }
 
     chIdx = 0;
@@ -594,9 +615,15 @@ bool start(DetectionSink cb)
         return false;
     }
 
+    esp_coex_preference_set(coexBiasToPref(initial_bias));
     active = true;
-    Serial.printf("[flockyou] active on ch=%u\n", (unsigned)chNow);
     return true;
+}
+
+void setCoexBias(CoexBias bias)
+{
+    if (!active) return;   // scanner idle → coex is BALANCE (set by stop())
+    esp_coex_preference_set(coexBiasToPref(bias));
 }
 
 void stop()

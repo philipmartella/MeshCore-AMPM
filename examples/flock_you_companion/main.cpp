@@ -116,13 +116,6 @@ void halt() {
 
 void setup() {
   Serial.begin(115200);
-  // Diagnostic: prove firmware Serial output reaches the host before any
-  // other subsystem can touch the UART. If you see this over the CH340,
-  // the physical path works and MESH_DEBUG_PRINTLN routing is the issue.
-  delay(200);
-  Serial.println();
-  Serial.println("=== FLOCKYOU BOOT ===");
-  Serial.flush();
 
   board.begin();
 
@@ -260,8 +253,7 @@ void loop() {
 #endif
   rtc_clock.tick();
 #ifdef ESP32
-  // No-op until FlockYouScanner::start() is called (step 4 wires in the
-  // BLE/UI toggle). Cheap early-return when the scanner is idle.
+  // Cheap early-return when the scanner is idle.
   FlockYouScanner::tick(millis());
 #endif
 
