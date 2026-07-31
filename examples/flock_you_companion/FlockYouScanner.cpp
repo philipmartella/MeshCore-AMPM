@@ -5,6 +5,7 @@
 #include <cstring>
 #include <esp_attr.h>
 #include <esp_coexist.h>
+#include <esp_heap_caps.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 
@@ -539,17 +540,44 @@ bool start(DetectionSink cb)
     memset((void *)dedupeTable, 0, sizeof(dedupeTable));
 
     if (!driverInitialized) {
+        Serial.printf("[flockyou] start: heap free=%u internal=%u largest=%u\n",
+                      (unsigned)ESP.getFreeHeap(),
+                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         WiFi.mode(WIFI_MODE_NULL);
+        // Bias coex toward BT BEFORE wifi_init so the driver's internal buffer
+        // sizing sees the "BT preferred" hint and doesn't try to grab as much.
+        esp_coex_preference_set(ESP_COEX_PREFER_BT);
         wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-        if (esp_wifi_init(&cfg) != ESP_OK)
+        // Shrink RX pool: promiscuous mode drops most frames anyway and we
+        // don't need deep queues. Defaults (10 static / 32 dynamic) starve
+        // when Bluedroid is already holding a big chunk of BT/WiFi shared RAM.
+        cfg.static_rx_buf_num  = 4;
+        cfg.dynamic_rx_buf_num = 16;
+        cfg.static_tx_buf_num  = 2;   // we never TX, but 0 is invalid (min 1)
+        cfg.dynamic_tx_buf_num = 16;
+        cfg.cache_tx_buf_num   = 0;
+        cfg.ampdu_rx_enable    = 0;
+        cfg.ampdu_tx_enable    = 0;
+        cfg.amsdu_tx_enable    = 0;
+        cfg.nvs_enable         = 0;
+        cfg.rx_mgmt_buf_num    = 5;
+        esp_err_t e_init = esp_wifi_init(&cfg);
+        if (e_init != ESP_OK) {
+            Serial.printf("[flockyou] esp_wifi_init FAIL 0x%x\n", (unsigned)e_init);
             return false;
+        }
         esp_wifi_set_storage(WIFI_STORAGE_RAM);
         esp_wifi_set_mode(WIFI_MODE_NULL);
-        if (esp_wifi_start() != ESP_OK) {
+        esp_err_t e_start = esp_wifi_start();
+        if (e_start != ESP_OK) {
+            Serial.printf("[flockyou] esp_wifi_start FAIL 0x%x\n", (unsigned)e_start);
             esp_wifi_deinit();
             return false;
         }
         driverInitialized = true;
+        Serial.printf("[flockyou] wifi driver up, heap now=%u\n",
+                      (unsigned)ESP.getFreeHeap());
     }
 
     chIdx = 0;
@@ -560,15 +588,14 @@ bool start(DetectionSink cb)
     wifi_promiscuous_filter_t filt = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT};
     esp_wifi_set_promiscuous_filter(&filt);
     esp_wifi_set_promiscuous_rx_cb(&sniffCb);
-    if (esp_wifi_set_promiscuous(true) != ESP_OK)
+    esp_err_t e_prom = esp_wifi_set_promiscuous(true);
+    if (e_prom != ESP_OK) {
+        Serial.printf("[flockyou] set_promiscuous FAIL 0x%x\n", (unsigned)e_prom);
         return false;
-
-    // Bias coex toward BT so BLE advertising / active connections aren't
-    // starved by our continuous-RX promiscuous load. Costs some captured
-    // Flock probe frames but keeps the phone-app connection alive.
-    esp_coex_preference_set(ESP_COEX_PREFER_BT);
+    }
 
     active = true;
+    Serial.printf("[flockyou] active on ch=%u\n", (unsigned)chNow);
     return true;
 }
 

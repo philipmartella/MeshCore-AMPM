@@ -44,6 +44,14 @@ class UITask : public AbstractUITask {
   int last_led_increment = 0;
 #endif
 
+#ifdef EXP_PIN_LED
+  // One-shot LED burst state for FlockYou new-MAC detections. 250ms on/off
+  // pattern for 1s, then LED returns to idle (OFF).
+  unsigned long _flock_led_end_ms = 0;
+  unsigned long _flock_led_next_toggle = 0;
+  bool _flock_led_on = false;
+#endif
+
 #ifdef PIN_USER_BTN_ANA
   unsigned long _analogue_pin_read_millis = millis();
 #endif
@@ -54,6 +62,7 @@ class UITask : public AbstractUITask {
   UIScreen* curr;
 
   void userLedHandler();
+  void flockLedBurstTick();
 
   // Button action handlers
   char checkDisplayOn(char c);
@@ -89,6 +98,9 @@ public:
   void toggleBuzzer();
   bool getGPSState();
   void toggleGPS();
+  // Called from the FlockYou detection sink on a new-MAC hit. Chirps buzzer,
+  // fires 1s LED burst, and forces an E-Ink refresh so the count updates.
+  void flockDetected();
 
 
   // from AbstractUITask

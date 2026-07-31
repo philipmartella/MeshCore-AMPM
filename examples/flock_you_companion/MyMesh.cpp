@@ -2,6 +2,30 @@
 
 #include <Arduino.h> // needed for PlatformIO
 #include <Mesh.h>
+#ifdef ESP32
+#include "FlockYouScanner.h"
+
+#ifdef DISPLAY_CLASS
+#include "ui-new/UITask.h"
+extern UITask ui_task;   // defined in main.cpp
+#endif
+
+// Detection sink: FlockYouScanner calls this from tick() drain. Route lines
+// via MESH_DEBUG_PRINTLN so they show up in the phone app's debug console.
+// Non-static so UITask can reuse the same sink from the E-Ink toggle page.
+void onFlockYouDetection(const FlockYouScanner::Detection &d)
+{
+    if (d.isNewMac) {
+        MESH_DEBUG_PRINTLN("[flockyou] DETECT %s rssi=%d ch=%u (new)", d.mac, d.rssi, d.channel);
+#ifdef DISPLAY_CLASS
+        ui_task.flockDetected();   // buzzer chirp + LED burst + E-Ink refresh
+#endif
+    } else {
+        MESH_DEBUG_PRINTLN("[flockyou] DETECT %s rssi=%d ch=%u count=%u", d.mac, d.rssi, d.channel,
+                           (unsigned)d.count);
+    }
+}
+#endif
 
 #define CMD_APP_START                 1
 #define CMD_SEND_TXT_MSG              2

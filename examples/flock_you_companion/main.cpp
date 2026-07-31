@@ -104,20 +104,6 @@ MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store
 
 /* END GLOBAL OBJECTS */
 
-#ifdef ESP32
-// Sink for FlockYouScanner sightings. Passed to FlockYouScanner::start() by
-// the future BLE / UI control paths (step 4+). For now the scanner is idle
-// at boot; when it does start, each new/rediscovered MAC surfaces here.
-static void onFlockYouDetection(const FlockYouScanner::Detection &d) {
-  if (d.isNewMac) {
-    MESH_DEBUG_PRINTLN("[flockyou] DETECT %s rssi=%d ch=%u (new)", d.mac, d.rssi, d.channel);
-  } else {
-    MESH_DEBUG_PRINTLN("[flockyou] DETECT %s rssi=%d ch=%u count=%u",
-                       d.mac, d.rssi, d.channel, (unsigned)d.count);
-  }
-}
-#endif
-
 void halt() {
   while (1) ;
 }
@@ -130,6 +116,13 @@ void halt() {
 
 void setup() {
   Serial.begin(115200);
+  // Diagnostic: prove firmware Serial output reaches the host before any
+  // other subsystem can touch the UART. If you see this over the CH340,
+  // the physical path works and MESH_DEBUG_PRINTLN routing is the issue.
+  delay(200);
+  Serial.println();
+  Serial.println("=== FLOCKYOU BOOT ===");
+  Serial.flush();
 
   board.begin();
 

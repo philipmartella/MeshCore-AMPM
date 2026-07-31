@@ -5,6 +5,12 @@
 #ifdef WIFI_SSID
   #include <WiFi.h>
 #endif
+#ifdef ESP32
+  #include "../FlockYouScanner.h"
+  // Defined in MyMesh.cpp; shared so the "!fy" command path and this UI page
+  // route detections through the same MESH_DEBUG_PRINTLN sink.
+  extern void onFlockYouDetection(const FlockYouScanner::Detection &d);
+#endif
 
 #ifndef AUTO_OFF_MILLIS
   #define AUTO_OFF_MILLIS     15000   // 15 seconds
@@ -95,6 +101,9 @@ class HomeScreen : public UIScreen {
 #endif
 #if UI_SENSORS_PAGE == 1
     SENSORS,
+#endif
+#ifdef ESP32
+    FLOCKYOU,
 #endif
     SHUTDOWN,
     Count    // keep as last
@@ -400,6 +409,28 @@ public:
       if (sensors_scroll) sensors_scroll_offset = (sensors_scroll_offset+1)%sensors_nb;
       else sensors_scroll_offset = 0;
 #endif
+#ifdef ESP32
+    } else if (_page == HomePage::FLOCKYOU) {
+      display.setTextSize(1);
+      bool running = FlockYouScanner::isRunning();
+
+      int y = 20;
+      display.setColor(DisplayDriver::LIGHT);
+      display.drawTextLeftAlign(0, y, "FlockYou");
+      display.setColor(running ? DisplayDriver::GREEN : DisplayDriver::RED);
+      display.drawTextRightAlign(display.width() - 1, y, running ? "SCANNING" : "OFF");
+
+      y += 12;
+      display.setColor(DisplayDriver::LIGHT);
+      display.drawTextLeftAlign(0, y, "Hits");
+      sprintf(tmp, "%u", (unsigned)FlockYouScanner::detectionCount());
+      display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+      y += 12;
+      display.drawTextLeftAlign(0, y, "Channel");
+      sprintf(tmp, "%u", (unsigned)FlockYouScanner::currentChannel());
+      display.drawTextRightAlign(display.width() - 1, y, tmp);
+#endif
     } else if (_page == HomePage::SHUTDOWN) {
       display.setColor(DisplayDriver::GREEN);
       display.setTextSize(1);
@@ -452,6 +483,22 @@ public:
     if (c == KEY_ENTER && _page == HomePage::SENSORS) {
       _task->toggleGPS();
       next_sensors_refresh=0;
+      return true;
+    }
+#endif
+#ifdef ESP32
+    if (c == KEY_ENTER && _page == HomePage::FLOCKYOU) {
+      if (FlockYouScanner::isRunning()) {
+        FlockYouScanner::stop();
+        _task->showAlert("FlockYou: OFF", 800);
+      } else {
+        if (FlockYouScanner::start(&onFlockYouDetection)) {
+          _task->notify(UIEventType::ack);
+          _task->showAlert("FlockYou: SCANNING", 800);
+        } else {
+          _task->showAlert("FlockYou start FAIL", 1000);
+        }
+      }
       return true;
     }
 #endif
@@ -609,6 +656,11 @@ switch(t){
   case UIEventType::ack:
     buzzer.play("ack:d=32,o=8,b=120:c");
     break;
+  case UIEventType::flockDetect:
+    // Ascending two-note chirp: B6 (~1976 Hz) then F7 (~2794 Hz), matching
+    // the upstream flock-you newDetectChirp (2000 Hz → 2800 Hz sweep).
+    buzzer.play("fyDetect:d=32,o=6,b=150:b,p,f7");
+    break;
   case UIEventType::roomMessage:
   case UIEventType::newContactMessage:
   case UIEventType::none:
@@ -674,6 +726,35 @@ void UITask::userLedHandler() {
 void UITask::setCurrScreen(UIScreen* c) {
   curr = c;
   _next_refresh = 100;
+}
+
+void UITask::flockLedBurstTick() {
+#ifdef EXP_PIN_LED
+  if (_flock_led_end_ms == 0) return;
+  unsigned long now = millis();
+  if (now >= _flock_led_end_ms) {
+    expander.digitalWrite(EXP_PIN_LED, LOW);
+    _flock_led_end_ms = 0;
+    _flock_led_on = false;
+    return;
+  }
+  if (now >= _flock_led_next_toggle) {
+    _flock_led_on = !_flock_led_on;
+    expander.digitalWrite(EXP_PIN_LED, _flock_led_on ? HIGH : LOW);
+    _flock_led_next_toggle = now + 250;
+  }
+#endif
+}
+
+void UITask::flockDetected() {
+  notify(UIEventType::flockDetect);
+#ifdef EXP_PIN_LED
+  unsigned long now = millis();
+  _flock_led_end_ms = now + 1000;
+  _flock_led_next_toggle = now;   // toggle immediately (starts ON)
+  _flock_led_on = false;          // burst tick will flip to true
+#endif
+  _next_refresh = 0;              // refresh FlockYou page immediately if visible
 }
 
 /*
@@ -782,6 +863,7 @@ void UITask::loop() {
   }
 
   userLedHandler();
+  flockLedBurstTick();
 
 #ifdef PIN_BUZZER
   if (buzzer.isPlaying())  buzzer.loop();

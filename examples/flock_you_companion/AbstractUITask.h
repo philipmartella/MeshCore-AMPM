@@ -19,7 +19,8 @@ enum class UIEventType {
     channelMessage,
     roomMessage,
     newContactMessage,
-    ack
+    ack,
+    flockDetect
 };
 
 class AbstractUITask {
