@@ -1,6 +1,9 @@
 #include <Arduino.h>   // needed for PlatformIO
 #include <Mesh.h>
 #include "MyMesh.h"
+#ifdef ESP32
+#include "FlockYouScanner.h"
+#endif
 
 // Believe it or not, this std C function is busted on some platforms!
 static uint32_t _atoi(const char* sp) {
@@ -100,6 +103,20 @@ MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store
 );
 
 /* END GLOBAL OBJECTS */
+
+#ifdef ESP32
+// Sink for FlockYouScanner sightings. Passed to FlockYouScanner::start() by
+// the future BLE / UI control paths (step 4+). For now the scanner is idle
+// at boot; when it does start, each new/rediscovered MAC surfaces here.
+static void onFlockYouDetection(const FlockYouScanner::Detection &d) {
+  if (d.isNewMac) {
+    MESH_DEBUG_PRINTLN("[flockyou] DETECT %s rssi=%d ch=%u (new)", d.mac, d.rssi, d.channel);
+  } else {
+    MESH_DEBUG_PRINTLN("[flockyou] DETECT %s rssi=%d ch=%u count=%u",
+                       d.mac, d.rssi, d.channel, (unsigned)d.count);
+  }
+}
+#endif
 
 void halt() {
   while (1) ;
@@ -249,6 +266,11 @@ void loop() {
   ui_task.loop();
 #endif
   rtc_clock.tick();
+#ifdef ESP32
+  // No-op until FlockYouScanner::start() is called (step 4 wires in the
+  // BLE/UI toggle). Cheap early-return when the scanner is idle.
+  FlockYouScanner::tick(millis());
+#endif
 
   if (!the_mesh.hasPendingWork()) {
 #if defined(NRF52_PLATFORM)
