@@ -57,6 +57,14 @@ class UITask : public AbstractUITask {
   bool _flock_led_on = false;
 #endif
 
+#ifdef EXP_PIN_LED_RED
+  // M5 red "power" LED state. On battery we drive the expander pin LOW
+  // to hold the LED at its dim baseline. On USB the pin is released to
+  // INPUT so hardware charge indication takes over.
+  bool _red_led_ext_pin_configured = false;
+  bool _red_led_pin_owned = false;
+#endif
+
 #ifdef ESP32
   // Last coex bias we pushed to the FlockYou scanner. Polled from loop();
   // pushed to the scanner on any transition.
@@ -71,9 +79,14 @@ class UITask : public AbstractUITask {
   UIScreen* home;
   UIScreen* msg_preview;
   UIScreen* curr;
+  // Concrete pointer to the home screen so handleTripleClick can call its
+  // page-specific handler without a C-style cast from the UIScreen* base.
+  // HomeScreen is defined in UITask.cpp (file-local); forward declare here.
+  class HomeScreen* homeScreen = nullptr;
 
   void userLedHandler();
   void flockLedBurstTick();
+  void redLedHeartbeatTick();
 
   // Button action handlers
   char checkDisplayOn(char c);
@@ -112,8 +125,11 @@ public:
   // Called from the FlockYou detection sink on a new-MAC hit. Chirps buzzer,
   // fires 1s LED burst, and forces an E-Ink refresh so the count updates.
   void flockDetected();
+  // Repeat-hit variant: LED burst + E-Ink refresh, no buzzer. Same visual
+  // acknowledgement as a new detection without the audible spam.
+  void flockRepeatDetected();
   // Standalone 1s LED burst (250ms on/off). Used for scanner start/stop
-  // events; also invoked internally by flockDetected().
+  // events; also invoked internally by flockDetected()/flockRepeatDetected().
   void flockLedBurst();
 #ifdef ESP32
   // Seed the coex-bias poller with the bias the caller just pushed to the

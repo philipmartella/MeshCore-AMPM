@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <cstring>
+#include <SPIFFS.h>
 #include <esp_attr.h>
 #include <esp_coexist.h>
 #include <esp_wifi.h>
@@ -18,6 +19,17 @@ namespace FlockYouScanner
 #define MAX_DETECTIONS 200
 #define DEDUPE_SLOTS 8
 #define ALERT_QUEUE_SIZE 32
+#define AUTOSAVE_INTERVAL_MS 60000
+
+// Session file layout: header {magic, version, count} then `count` packed
+// FYDetection records back-to-back. Bump kFileVersion when FYDetection's
+// on-disk layout changes so a stale file is rejected instead of parsed as
+// garbage. Path is fixed under SPIFFS root.
+static const char kSessionFile[] = "/flockyou_session.dat";
+static const uint32_t kFileMagic = 0x4659534E;   // "FYSN"
+// v2: MAC stored as 6 raw bytes (was char[18]); firstSeen dropped (was unused
+// downstream); struct packed to eliminate padding written to disk.
+static const uint8_t kFileVersion = 2;
 
 // IE-signature fingerprint of the Flock camera Wi-Fi stack (LiteON module).
 // Comma-separated fragment list: non-vendor IEs by decimal tag id, vendor IEs
@@ -61,22 +73,58 @@ static volatile size_t alertHead = 0;
 static volatile size_t alertTail = 0;
 static portMUX_TYPE queueMux = portMUX_INITIALIZER_UNLOCKED;
 
-typedef struct {
-    char mac[18];
+// Packed to avoid alignment holes being written to disk verbatim (noise on
+// flash, and layout could drift across compilers within the same file
+// version). Xtensa handles unaligned int32 access via multi-load, no fault.
+typedef struct __attribute__((packed)) {
+    uint8_t mac[6];       // raw MAC bytes; formatted at drain time for the sink
     int8_t rssi;
     uint8_t channel;
-    uint32_t firstSeen;
-    uint32_t lastSeen;
+    uint32_t lastSeen;    // millis; 0 = loaded from disk and not yet seen this session
     uint16_t count;
+    bool hasGps;
+    int32_t lat_e6;
+    int32_t lon_e6;
 } FYDetection;
 
 static FYDetection detTable[MAX_DETECTIONS];
 static int detTableCount = 0;
+static bool sessionDirty = false;
+static uint32_t lastSaveMs = 0;
+static bool loadPersistedCalled = false;
+static GpsSnapshotFn gpsProvider = nullptr;
+
+// Write the session file, checking every write. On failure, remove the
+// torn file and leave sessionDirty set so the next opportunity retries.
+static bool writeSessionFile()
+{
+    File f = SPIFFS.open(kSessionFile, "w");
+    if (!f) {
+        Serial.println("[flockyou] session save FAIL (open)");
+        return false;
+    }
+    uint16_t count = (uint16_t)detTableCount;
+    bool ok = (f.write((const uint8_t *)&kFileMagic, 4) == 4
+            && f.write(&kFileVersion, 1) == 1
+            && f.write((const uint8_t *)&count, 2) == 2);
+    for (int i = 0; ok && i < detTableCount; i++) {
+        ok = (f.write((const uint8_t *)&detTable[i], sizeof(FYDetection))
+              == sizeof(FYDetection));
+    }
+    f.close();
+    if (!ok) {
+        Serial.println("[flockyou] session save FAIL (write) - removing torn file");
+        SPIFFS.remove(kSessionFile);
+        return false;
+    }
+    sessionDirty = false;
+    return true;
+}
 
 // Serial-rate-limit dedupe: suppresses repeat emit within ALERT_COOLDOWN_MS
 // for the same MAC. The detection table above still counts every hit.
 static struct {
-    char mac[18];
+    uint8_t mac[6];   // raw bytes; matches AlertEntry / FYDetection
     uint32_t ts;
 } dedupeTable[DEDUPE_SLOTS];
 static size_t dedupeIdx = 0;
@@ -449,19 +497,37 @@ static void IRAM_ATTR sniffCb(void *buf, wifi_promiscuous_pkt_type_t type)
     enqueue(hdr->addr2, rssi, ch);
 }
 
-// isNewMac == true when the MAC is either brand new to this session OR has been
-// silent for more than REDISCOVER_MS (drove away and came back). Callers use
+// isNewMac == true when the MAC is either brand new to this session/lifetime
+// OR was loaded from a prior session and hasn't been seen yet this power-cycle
+// (lastSeen==0) OR has been silent for more than REDISCOVER_MS. Callers use
 // this to fire the ascending detection chirp only on genuinely new sightings.
-static int updateDetectionTable(const char *mac, int8_t rssi, uint8_t ch, uint32_t now, bool *isNewMac)
+//
+// Note: lastSeen==0 is the "loaded but unseen" sentinel; we never write 0 for
+// a real sighting (nowStamp() below coerces 0→1). So the sentinel is unambiguous
+// even across millis() rollover.
+static inline uint32_t nowStamp(uint32_t now) { return now == 0 ? 1 : now; }
+
+static int updateDetectionTable(const uint8_t *mac_bytes, int8_t rssi, uint8_t ch,
+                                uint32_t now, bool *isNewMac)
 {
     for (int i = 0; i < detTableCount; i++) {
-        if (strcasecmp(detTable[i].mac, mac) == 0) {
-            bool rediscover = (now - detTable[i].lastSeen) > REDISCOVER_MS;
+        if (memcmp(detTable[i].mac, mac_bytes, 6) == 0) {
+            bool rediscover = (detTable[i].lastSeen == 0)
+                              || ((now - detTable[i].lastSeen) > REDISCOVER_MS);
             if (detTable[i].count < 0xFFFF)
                 detTable[i].count++;
-            detTable[i].lastSeen = now;
+            detTable[i].lastSeen = nowStamp(now);
             detTable[i].rssi = rssi;
             detTable[i].channel = ch;
+            if (rediscover && gpsProvider) {
+                int32_t lat = 0, lon = 0;
+                if (gpsProvider(lat, lon)) {
+                    detTable[i].hasGps = true;
+                    detTable[i].lat_e6 = lat;
+                    detTable[i].lon_e6 = lon;
+                }
+            }
+            sessionDirty = true;
             if (isNewMac)
                 *isNewMac = rediscover;
             return i;
@@ -473,30 +539,44 @@ static int updateDetectionTable(const char *mac, int8_t rssi, uint8_t ch, uint32
         return -1;
     }
     FYDetection &d = detTable[detTableCount];
-    strlcpy(d.mac, mac, sizeof(d.mac));
+    memcpy(d.mac, mac_bytes, 6);
     d.rssi = rssi;
     d.channel = ch;
-    d.firstSeen = now;
-    d.lastSeen = now;
+    d.lastSeen = nowStamp(now);
     d.count = 1;
+    d.hasGps = false;
+    d.lat_e6 = 0;
+    d.lon_e6 = 0;
+    if (gpsProvider) {
+        int32_t lat = 0, lon = 0;
+        if (gpsProvider(lat, lon)) {
+            d.hasGps = true;
+            d.lat_e6 = lat;
+            d.lon_e6 = lon;
+        }
+    }
     detTableCount++;
+    sessionDirty = true;
     if (isNewMac)
         *isNewMac = true;
     return detTableCount - 1;
 }
 
-static bool suppressDup(const char *mac, uint32_t now)
+static bool suppressDup(const uint8_t *mac_bytes, uint32_t now)
 {
     for (size_t i = 0; i < DEDUPE_SLOTS; i++) {
-        if (strcmp(dedupeTable[i].mac, mac) == 0) {
+        if (memcmp(dedupeTable[i].mac, mac_bytes, 6) == 0
+            // memcmp against zero-initialised slot may spuriously match a
+            // real all-zero MAC; treat ts==0 slots as empty for safety.
+            && dedupeTable[i].ts != 0) {
             if ((now - dedupeTable[i].ts) < ALERT_COOLDOWN_MS)
                 return true;
-            dedupeTable[i].ts = now;
+            dedupeTable[i].ts = nowStamp(now);
             return false;
         }
     }
-    strlcpy(dedupeTable[dedupeIdx].mac, mac, sizeof(dedupeTable[0].mac));
-    dedupeTable[dedupeIdx].ts = now;
+    memcpy(dedupeTable[dedupeIdx].mac, mac_bytes, 6);
+    dedupeTable[dedupeIdx].ts = nowStamp(now);
     dedupeIdx = (dedupeIdx + 1) % DEDUPE_SLOTS;
     return false;
 }
@@ -524,23 +604,23 @@ static void drainAlerts(uint32_t now)
         alertTail = (alertTail + 1) % ALERT_QUEUE_SIZE;
         portEXIT_CRITICAL(&queueMux);
 
-        char macStr[18];
-        snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x", e.mac[0], e.mac[1], e.mac[2], e.mac[3], e.mac[4],
-                 e.mac[5]);
-
         bool isNew = false;
-        int idx = updateDetectionTable(macStr, e.rssi, e.channel, now, &isNew);
+        int idx = updateDetectionTable(e.mac, e.rssi, e.channel, now, &isNew);
 
-        if (suppressDup(macStr, now))
+        if (suppressDup(e.mac, now))
             continue;
 
         if (sink) {
             Detection d;
-            strlcpy(d.mac, macStr, sizeof(d.mac));
+            snprintf(d.mac, sizeof(d.mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+                     e.mac[0], e.mac[1], e.mac[2], e.mac[3], e.mac[4], e.mac[5]);
             d.rssi = e.rssi;
             d.channel = e.channel;
             d.count = (idx >= 0) ? detTable[idx].count : 1;
             d.isNewMac = isNew;
+            d.hasGps = (idx >= 0) ? detTable[idx].hasGps : false;
+            d.lat_e6 = (idx >= 0) ? detTable[idx].lat_e6 : 0;
+            d.lon_e6 = (idx >= 0) ? detTable[idx].lon_e6 : 0;
             sink(d);
         }
     }
@@ -554,16 +634,15 @@ static esp_coex_prefer_t coexBiasToPref(CoexBias b)
 bool start(DetectionSink cb, CoexBias initial_bias)
 {
     // Clean re-arm if called while already running: caller may pass a new
-    // sink or want dedupe/detection state cleared.
+    // sink or want ephemeral session state cleared.
     if (active) stop();
 
     sink = cb;
     compileOuis();
-    // Reset ALL per-session state — leaving dedupeTable/detTable/alertQueue
-    // populated across sessions would fire stale alerts on the next start().
+    // Reset ephemeral per-session state so stale queue entries or cooldown
+    // timestamps from the prior start don't leak. detTable is intentionally
+    // preserved — it's the persisted history, cleared only via clearHistory().
     memset((void *)dedupeTable, 0, sizeof(dedupeTable));
-    memset(detTable, 0, sizeof(detTable));
-    detTableCount = 0;
     dedupeIdx = 0;
     portENTER_CRITICAL(&queueMux);
     alertHead = alertTail = 0;
@@ -630,6 +709,14 @@ void stop()
 {
     if (!active)
         return;
+    // Force-flush any pending dirty state BEFORE we go idle. saveIfDirty()
+    // from tick() early-returns when !active, so without this a stop-then-
+    // reboot loses detections captured since the last autosave window.
+    if (sessionDirty) {
+        if (writeSessionFile()) {
+            lastSaveMs = nowStamp(millis());
+        }
+    }
     esp_wifi_set_promiscuous(false);
     // Restore default coex balancing now that we're not hammering the radio.
     esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
@@ -644,6 +731,88 @@ void tick(uint32_t now)
         return;
     hopChannelIfDue(now);
     drainAlerts(now);
+    saveIfDirty(now);
+}
+
+void setGpsProvider(GpsSnapshotFn fn)
+{
+    gpsProvider = fn;
+}
+
+bool loadPersisted()
+{
+    // Contract: call once at boot. A second call would zero detTableCount
+    // before the header check, so if the file went missing between calls
+    // (or is corrupt on retry) we'd lose the in-memory table we already
+    // populated. Guard makes that impossible.
+    if (loadPersistedCalled) {
+        Serial.println("[flockyou] loadPersisted called twice - ignored");
+        return false;
+    }
+    loadPersistedCalled = true;
+    if (!SPIFFS.exists(kSessionFile))
+        return false;
+    File f = SPIFFS.open(kSessionFile, "r");
+    if (!f)
+        return false;
+    uint32_t magic = 0;
+    uint8_t version = 0;
+    uint16_t count = 0;
+    if (f.read((uint8_t *)&magic, 4) != 4
+        || f.read(&version, 1) != 1
+        || f.read((uint8_t *)&count, 2) != 2
+        || magic != kFileMagic
+        || version != kFileVersion) {
+        f.close();
+        return false;
+    }
+    if (count > MAX_DETECTIONS)
+        count = MAX_DETECTIONS;
+    detTableCount = 0;
+    for (uint16_t i = 0; i < count; i++) {
+        FYDetection e;
+        if (f.read((uint8_t *)&e, sizeof(FYDetection)) != (int)sizeof(FYDetection))
+            break;
+        // Zero the session-scoped timestamp so isNew fires on rediscovery
+        // this power-cycle (matches upstream's "always alert on re-encounter"
+        // semantics for the driving-around use case).
+        e.lastSeen = 0;
+        detTable[detTableCount++] = e;
+    }
+    f.close();
+    sessionDirty = false;
+    Serial.printf("[flockyou] loaded %d persisted detections\n", detTableCount);
+    return true;
+}
+
+void saveIfDirty(uint32_t now)
+{
+    if (!sessionDirty)
+        return;
+    if (lastSaveMs != 0 && (now - lastSaveMs) < AUTOSAVE_INTERVAL_MS)
+        return;
+    if (writeSessionFile()) {
+        // Coerce 0→1 so the "first save?" sentinel above stays unambiguous
+        // even at the once-per-49.7-days rollover instant.
+        lastSaveMs = nowStamp(now);
+    }
+    // On write failure: sessionDirty stays true, lastSaveMs unchanged →
+    // next tick past the throttle window will retry.
+}
+
+void clearHistory()
+{
+    memset(detTable, 0, sizeof(detTable));
+    detTableCount = 0;
+    // Also wipe dedupe cooldown so a MAC seen just before the clear
+    // re-fires cleanly as new on its next hit (matches user intent when
+    // clearing mid-scan).
+    memset((void *)dedupeTable, 0, sizeof(dedupeTable));
+    dedupeIdx = 0;
+    if (SPIFFS.exists(kSessionFile))
+        SPIFFS.remove(kSessionFile);
+    sessionDirty = false;
+    lastSaveMs = 0;
 }
 
 bool isRunning()

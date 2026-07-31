@@ -420,13 +420,13 @@ public:
 
       y += 12;
       display.setColor(DisplayDriver::LIGHT);
-      display.drawTextLeftAlign(0, y, "Hits");
-      sprintf(tmp, "%u", (unsigned)FlockYouScanner::detectionCount());
+      display.drawTextLeftAlign(0, y, "Channel");
+      sprintf(tmp, "%u", (unsigned)FlockYouScanner::currentChannel());
       display.drawTextRightAlign(display.width() - 1, y, tmp);
 
       y += 12;
-      display.drawTextLeftAlign(0, y, "Channel");
-      sprintf(tmp, "%u", (unsigned)FlockYouScanner::currentChannel());
+      display.drawTextLeftAlign(0, y, "Hits");
+      sprintf(tmp, "%u", (unsigned)FlockYouScanner::detectionCount());
       display.drawTextRightAlign(display.width() - 1, y, tmp);
 #endif
     } else if (_page == HomePage::SHUTDOWN) {
@@ -510,6 +510,24 @@ public:
       _shutdown_init = true;  // need to wait for button to be released
       return true;
     }
+    return false;
+  }
+
+  // Per-page triple-click handler. Returns true if the gesture was consumed
+  // (UITask::handleTripleClick then skips its default buzzer-quiet toggle).
+  bool onTripleClick() {
+#ifdef ESP32
+    // Triple-click on FLOCKYOU page clears the persisted detection history
+    // (both in-memory table and the SPIFFS session file). Safe to call
+    // while scanning — clearHistory() also wipes the dedupe cooldown so
+    // any in-flight MAC will re-fire cleanly as new.
+    if (_page == HomePage::FLOCKYOU) {
+      FlockYouScanner::clearHistory();
+      _task->notify(UIEventType::ack);
+      _task->showAlert("FlockYou cleared", 1000);
+      return true;
+    }
+#endif
     return false;
   }
 };
@@ -637,7 +655,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   _alert_expiry = 0;
 
   splash = new SplashScreen(this);
-  home = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
+  HomeScreen* hs = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
+  home = hs;
+  homeScreen = hs;   // concrete pointer for page-specific handlers
   msg_preview = new MsgPreviewScreen(this, &rtc_clock);
   setCurrScreen(splash);
 }
@@ -751,6 +771,47 @@ void UITask::flockLedBurstTick() {
 #endif
 }
 
+void UITask::redLedHeartbeatTick() {
+#ifdef EXP_PIN_LED_RED
+  // On USB power: release the pin to INPUT (high-impedance) so the M5's
+  // hardware-side charge indicator can drive the LED without us fighting
+  // it. On battery: own the pin and hold it LOW so the LED stays at its
+  // dim baseline (not blinking — an always-on "device alive" indicator
+  // that doesn't drain much).
+  //
+  // USB-present detection: M5 wires VBUS-present to GPIO 12 (per Meshtastic
+  // variant's EXT_PWR_DETECT). Direct digitalRead — MainBoard's virtual
+  // isExternalPowered() returns false by default and neither ESP32Board nor
+  // ThinknodeM5Board override it, so we can't use it here.
+  const int EXT_PWR_PIN = 12;
+
+  // Configure the detect pin lazily on first tick — cheap idempotent op.
+  // Plain INPUT (no pull) matches Meshtastic's Power.cpp default; the M5's
+  // VBUS-present line may go through a resistor that an internal pulldown
+  // would fight, giving a stuck-LOW read and defeating USB detection.
+  if (!_red_led_ext_pin_configured) {
+    pinMode(EXT_PWR_PIN, INPUT);
+    _red_led_ext_pin_configured = true;
+  }
+  bool on_usb = digitalRead(EXT_PWR_PIN) == HIGH;
+
+  if (on_usb) {
+    if (_red_led_pin_owned) {
+      expander.pinMode(EXP_PIN_LED_RED, INPUT);
+      _red_led_pin_owned = false;
+    }
+    return;
+  }
+
+  // On battery — one-shot claim, drive LOW, then nothing more per tick.
+  if (!_red_led_pin_owned) {
+    expander.pinMode(EXP_PIN_LED_RED, OUTPUT);
+    expander.digitalWrite(EXP_PIN_LED_RED, LOW);
+    _red_led_pin_owned = true;
+  }
+#endif
+}
+
 void UITask::flockLedBurst() {
 #ifdef EXP_PIN_LED
   unsigned long now = millis();
@@ -765,6 +826,11 @@ void UITask::flockDetected() {
   notify(UIEventType::flockDetect);
   flockLedBurst();
   _next_refresh = 0;              // refresh FlockYou page immediately if visible
+}
+
+void UITask::flockRepeatDetected() {
+  flockLedBurst();
+  _next_refresh = 0;
 }
 
 /*
@@ -874,6 +940,7 @@ void UITask::loop() {
 
   userLedHandler();
   flockLedBurstTick();
+  redLedHeartbeatTick();
 
 #ifdef ESP32
   // Poll BT state and push transitions to the scanner's coex bias. Cheap:
@@ -986,7 +1053,14 @@ char UITask::handleDoubleClick(char c) {
 char UITask::handleTripleClick(char c) {
   MESH_DEBUG_PRINTLN("UITask: triple click triggered");
   checkDisplayOn(c);
-  toggleBuzzer();
+  // Give the current home page first refusal (e.g. FLOCKYOU page consumes
+  // triple-click to clear history). Falls through to global buzzer toggle
+  // on any other page.
+  if (curr == home && homeScreen && homeScreen->onTripleClick()) {
+    // handled by home page
+  } else {
+    toggleBuzzer();
+  }
   c = 0;
   return c;
 }

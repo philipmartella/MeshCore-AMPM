@@ -3,6 +3,21 @@
 #include "MyMesh.h"
 #ifdef ESP32
 #include "FlockYouScanner.h"
+
+// GPS shim handed to FlockYouScanner so new-MAC detections can be tagged
+// with the current fix. Runs in loop context, safe to touch sensors.
+// Re-checks isValid() after reading both coords to defend against the tiny
+// window where the parser task might invalidate the fix mid-read.
+static bool flockyou_gps_snapshot(int32_t &lat_e6, int32_t &lon_e6) {
+  LocationProvider* nmea = sensors.getLocationProvider();
+  if (!nmea || !nmea->isValid()) return false;
+  int32_t lat = (int32_t)nmea->getLatitude();
+  int32_t lon = (int32_t)nmea->getLongitude();
+  if (!nmea->isValid()) return false;
+  lat_e6 = lat;
+  lon_e6 = lon;
+  return true;
+}
 #endif
 
 // Believe it or not, this std C function is busted on some platforms!
@@ -233,6 +248,11 @@ void setup() {
 #endif
 
   sensors.begin();
+
+#ifdef ESP32
+  FlockYouScanner::setGpsProvider(&flockyou_gps_snapshot);
+  FlockYouScanner::loadPersisted();   // populate detection table from disk
+#endif
 
 #if ENV_INCLUDE_GPS == 1
   the_mesh.applyGpsPrefs();

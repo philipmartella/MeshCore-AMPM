@@ -16,13 +16,23 @@ extern UITask ui_task;   // defined in main.cpp
 void onFlockYouDetection(const FlockYouScanner::Detection &d)
 {
     if (d.isNewMac) {
-        MESH_DEBUG_PRINTLN("[flockyou] DETECT %s rssi=%d ch=%u (new)", d.mac, d.rssi, d.channel);
+        if (d.hasGps) {
+            MESH_DEBUG_PRINTLN("[flockyou] DETECT %s rssi=%d ch=%u (new) gps=%.6f,%.6f",
+                               d.mac, d.rssi, d.channel,
+                               d.lat_e6 / 1e6, d.lon_e6 / 1e6);
+        } else {
+            MESH_DEBUG_PRINTLN("[flockyou] DETECT %s rssi=%d ch=%u (new) gps=NONE",
+                               d.mac, d.rssi, d.channel);
+        }
 #ifdef DISPLAY_CLASS
         ui_task.flockDetected();   // buzzer chirp + LED burst + E-Ink refresh
 #endif
     } else {
         MESH_DEBUG_PRINTLN("[flockyou] DETECT %s rssi=%d ch=%u count=%u", d.mac, d.rssi, d.channel,
                            (unsigned)d.count);
+#ifdef DISPLAY_CLASS
+        ui_task.flockRepeatDetected();   // LED burst + E-Ink refresh, no chirp
+#endif
     }
 }
 #endif
@@ -86,6 +96,13 @@ void onFlockYouDetection(const FlockYouScanner::Detection &d)
 #define CMD_SET_DEFAULT_FLOOD_SCOPE   63
 #define CMD_GET_DEFAULT_FLOOD_SCOPE   64
 #define CMD_SEND_RAW_PACKET           65
+
+// FlockYou extension codes (0xF0+ is safely above Meshcore's stock range,
+// leaving room for upstream to grow without stepping on us). For a future
+// Flutter-app customisation to drive scanner state remotely.
+#define CMD_FLOCKYOU_ENABLE           0xF0
+#define CMD_FLOCKYOU_DISABLE          0xF1
+#define CMD_FLOCKYOU_CLEAR            0xF2
 
 // Stats sub-types for CMD_GET_STATS
 #define STATS_TYPE_CORE               0
@@ -2010,6 +2027,26 @@ void MyMesh::handleCmdFrame(size_t len) {
     } else {
       writeErrFrame(ERR_CODE_TABLE_FULL);
     }
+#ifdef ESP32
+  } else if (cmd_frame[0] == CMD_FLOCKYOU_ENABLE) {
+    // Start with PreferBT — the command arrived via BLE, so BLE is up.
+    // UITask's coex poller will refine if BLE state changes later.
+    FlockYouScanner::CoexBias bias = FlockYouScanner::CoexBias::PreferBT;
+    if (FlockYouScanner::start(&onFlockYouDetection, bias)) {
+#ifdef DISPLAY_CLASS
+      ui_task.notedFlockCoexBias(bias);
+#endif
+      writeOKFrame();
+    } else {
+      writeErrFrame(ERR_CODE_TABLE_FULL);   // scanner start failed (usually WiFi RAM starvation)
+    }
+  } else if (cmd_frame[0] == CMD_FLOCKYOU_DISABLE) {
+    FlockYouScanner::stop();
+    writeOKFrame();
+  } else if (cmd_frame[0] == CMD_FLOCKYOU_CLEAR) {
+    FlockYouScanner::clearHistory();
+    writeOKFrame();
+#endif
   } else {
     writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
     MESH_DEBUG_PRINTLN("ERROR: unknown command: %02X", cmd_frame[0]);

@@ -25,17 +25,31 @@ struct Detection {
     uint8_t channel;
     uint16_t count;
     bool isNewMac;
+    // GPS snapshot taken at drain time (loop context). hasGps=false when the
+    // provider is unset or reports no fix.
+    bool hasGps;
+    int32_t lat_e6;
+    int32_t lon_e6;
 };
 
 using DetectionSink = void (*)(const Detection &);
+
+// Optional GPS provider — populates out params with current fix in
+// microdegrees (NMEA native format). Returns true if a valid fix exists.
+// Registered once at boot via setGpsProvider(); called from drain-loop
+// context, not ISR, so I2C/UART access is fine.
+using GpsSnapshotFn = bool (*)(int32_t &lat_e6, int32_t &lon_e6);
+void setGpsProvider(GpsSnapshotFn fn);
 
 enum class CoexBias {
     PreferBT,     // protect BLE link (adv or connected)
     PreferWifi,   // maximise scanner throughput when BLE is off
 };
 
-// If already running, start() internally stops first (clean re-arm with the
-// new sink and dedupe/detection state cleared) before re-initialising.
+// If already running, start() internally stops first (clean re-arm with
+// alert queue and dedupe state cleared) before re-initialising. The
+// detection table is preserved across start/stop cycles — clear it via
+// clearHistory() if you want a fresh count.
 bool start(DetectionSink sink, CoexBias initial_bias);
 void stop();
 void tick(uint32_t now_ms);
@@ -45,5 +59,14 @@ uint8_t currentChannel();
 
 // Runtime coex adjustment. No-op if scanner isn't active.
 void setCoexBias(CoexBias bias);
+
+// Session persistence — SPIFFS-backed, matches upstream's session.json role
+// but in a compact packed-binary format. loadPersisted() populates the
+// detection table from disk (call once at boot after SPIFFS.begin()).
+// saveIfDirty() writes to disk when the table has changed AND at least
+// AUTOSAVE_INTERVAL_MS has elapsed since the last save.
+bool loadPersisted();
+void saveIfDirty(uint32_t now_ms);
+void clearHistory();  // wipes detTable + persisted file
 
 } // namespace FlockYouScanner
