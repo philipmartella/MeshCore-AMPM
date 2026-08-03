@@ -57,14 +57,6 @@ class UITask : public AbstractUITask {
   bool _flock_led_on = false;
 #endif
 
-#ifdef EXP_PIN_LED_RED
-  // M5 red "power" LED state. On battery we drive the expander pin LOW
-  // to hold the LED at its dim baseline. On USB the pin is released to
-  // INPUT so hardware charge indication takes over.
-  bool _red_led_ext_pin_configured = false;
-  bool _red_led_pin_owned = false;
-#endif
-
 #ifdef ESP32
   // Last coex bias we pushed to the FlockYou scanner. Polled from loop();
   // pushed to the scanner on any transition.
@@ -86,7 +78,6 @@ class UITask : public AbstractUITask {
 
   void userLedHandler();
   void flockLedBurstTick();
-  void redLedHeartbeatTick();
 
   // Button action handlers
   char checkDisplayOn(char c);

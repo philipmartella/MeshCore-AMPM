@@ -649,6 +649,17 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   _sensors = sensors;
   _auto_off = millis() + AUTO_OFF_MILLIS;
 
+#if defined(EXP_PIN_LED_ENABLE) && defined(EXP_PIN_LED_RED)
+  // Assert the LED power gate HIGH (OR-arranged with VBUS) so the LED
+  // rail is always powered. Leave the red-LED pin itself as INPUT so
+  // the M5's hardware charging circuit fully owns visible behaviour:
+  // blink while charging, solid when charged, off on battery. Writing
+  // HIGH to pin 3 was inhibiting the hardware blink pattern.
+  expander.pinMode(EXP_PIN_LED_ENABLE, OUTPUT);
+  expander.digitalWrite(EXP_PIN_LED_ENABLE, HIGH);
+  expander.pinMode(EXP_PIN_LED_RED, INPUT);
+#endif
+
 #if defined(PIN_USER_BTN)
   user_btn.begin();
 #endif
@@ -792,47 +803,6 @@ void UITask::flockLedBurstTick() {
 #endif
 }
 
-void UITask::redLedHeartbeatTick() {
-#ifdef EXP_PIN_LED_RED
-  // On USB power: release the pin to INPUT (high-impedance) so the M5's
-  // hardware-side charge indicator can drive the LED without us fighting
-  // it. On battery: own the pin and hold it LOW so the LED stays at its
-  // dim baseline (not blinking — an always-on "device alive" indicator
-  // that doesn't drain much).
-  //
-  // USB-present detection: M5 wires VBUS-present to GPIO 12 (per Meshtastic
-  // variant's EXT_PWR_DETECT). Direct digitalRead — MainBoard's virtual
-  // isExternalPowered() returns false by default and neither ESP32Board nor
-  // ThinknodeM5Board override it, so we can't use it here.
-  const int EXT_PWR_PIN = 12;
-
-  // Configure the detect pin lazily on first tick — cheap idempotent op.
-  // Plain INPUT (no pull) matches Meshtastic's Power.cpp default; the M5's
-  // VBUS-present line may go through a resistor that an internal pulldown
-  // would fight, giving a stuck-LOW read and defeating USB detection.
-  if (!_red_led_ext_pin_configured) {
-    pinMode(EXT_PWR_PIN, INPUT);
-    _red_led_ext_pin_configured = true;
-  }
-  bool on_usb = digitalRead(EXT_PWR_PIN) == HIGH;
-
-  if (on_usb) {
-    if (_red_led_pin_owned) {
-      expander.pinMode(EXP_PIN_LED_RED, INPUT);
-      _red_led_pin_owned = false;
-    }
-    return;
-  }
-
-  // On battery — one-shot claim, drive LOW, then nothing more per tick.
-  if (!_red_led_pin_owned) {
-    expander.pinMode(EXP_PIN_LED_RED, OUTPUT);
-    expander.digitalWrite(EXP_PIN_LED_RED, LOW);
-    _red_led_pin_owned = true;
-  }
-#endif
-}
-
 void UITask::flockLedBurst() {
 #ifdef EXP_PIN_LED
   unsigned long now = millis();
@@ -961,7 +931,6 @@ void UITask::loop() {
 
   userLedHandler();
   flockLedBurstTick();
-  redLedHeartbeatTick();
 
 #ifdef ESP32
   // Poll BT state and push transitions to the scanner's coex bias. Cheap:
