@@ -411,23 +411,51 @@ public:
     } else if (_page == HomePage::FLOCKYOU) {
       display.setTextSize(1);
       bool running = FlockYouScanner::isRunning();
+      // Status label reflects coex bias: SNIFF HIGH when BT is off (WiFi
+      // gets radio priority for max probe capture); SNIFF LOW when BT is
+      // up (we cede time to keep the phone link alive). Diagnostic value:
+      // if drive-test yields no hits, glance here to confirm state.
+      const char *status_txt;
+      if (!running) {
+        status_txt = "OFF";
+      } else {
+        status_txt = _task->isSerialEnabled() ? "SNIFF LOW" : "SNIFF HIGH";
+      }
 
       int y = 20;
       display.setColor(DisplayDriver::LIGHT);
       display.drawTextLeftAlign(0, y, "FlockYou");
       display.setColor(running ? DisplayDriver::GREEN : DisplayDriver::RED);
-      display.drawTextRightAlign(display.width() - 1, y, running ? "SCANNING" : "OFF");
+      display.drawTextRightAlign(display.width() - 1, y, status_txt);
 
-      y += 12;
+      y += 10;
       display.setColor(DisplayDriver::LIGHT);
       display.drawTextLeftAlign(0, y, "Channel");
       sprintf(tmp, "%u", (unsigned)FlockYouScanner::currentChannel());
       display.drawTextRightAlign(display.width() - 1, y, tmp);
 
-      y += 12;
+      y += 10;
       display.drawTextLeftAlign(0, y, "Hits");
       sprintf(tmp, "%u", (unsigned)FlockYouScanner::detectionCount());
       display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+      // "Visible" = MACs currently in the 5s alert-cooldown table (max 8).
+      // Approximates "how many cameras are within earshot right now".
+      y += 10;
+      display.drawTextLeftAlign(0, y, "Visible");
+      sprintf(tmp, "%u", (unsigned)FlockYouScanner::dedupeActiveCount(millis()));
+      display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+      // Pipeline diagnostics row — o = Flock-adjacent OUI matches,
+      // s = full signature matches. During a drive-test:
+      //   o == 0        → no Flock-adjacent OUIs seen (no cameras in range)
+      //   o > 0, s == 0 → OUI hits but sig didn't match — real cameras
+      //                   emitting a sig variant we don't recognise.
+      y += 10;
+      sprintf(tmp, "o:%u s:%u",
+              (unsigned)FlockYouScanner::ouiHitsCount(),
+              (unsigned)FlockYouScanner::sigMatchesCount());
+      display.drawTextCentered(display.width() / 2, y, tmp);
 #endif
     } else if (_page == HomePage::SHUTDOWN) {
       display.setColor(DisplayDriver::GREEN);

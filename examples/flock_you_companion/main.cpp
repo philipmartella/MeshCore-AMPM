@@ -5,17 +5,14 @@
 #include "FlockYouScanner.h"
 
 // GPS shim handed to FlockYouScanner so new-MAC detections can be tagged
-// with the current fix. Runs in loop context, safe to touch sensors.
-// Re-checks isValid() after reading both coords to defend against the tiny
-// window where the parser task might invalidate the fix mid-read.
-static bool flockyou_gps_snapshot(int32_t &lat_e6, int32_t &lon_e6) {
-  LocationProvider* nmea = sensors.getLocationProvider();
-  if (!nmea || !nmea->isValid()) return false;
-  int32_t lat = (int32_t)nmea->getLatitude();
-  int32_t lon = (int32_t)nmea->getLongitude();
-  if (!nmea->isValid()) return false;
-  lat_e6 = lat;
-  lon_e6 = lon;
+// with the current fix. Reads Meshcore's cached position (updated by the
+// sensor loop only when the provider reports isValid — so a nonzero value
+// implies we had a valid fix at some point this power-cycle). 0,0 is the
+// "no fix yet" sentinel matching Meshcore's own default.
+static bool flockyouGpsSnapshot(int32_t &lat_e6, int32_t &lon_e6) {
+  if (sensors.node_lat == 0.0 && sensors.node_lon == 0.0) return false;
+  lat_e6 = (int32_t)(sensors.node_lat * 1000000.0);
+  lon_e6 = (int32_t)(sensors.node_lon * 1000000.0);
   return true;
 }
 #endif
@@ -250,7 +247,7 @@ void setup() {
   sensors.begin();
 
 #ifdef ESP32
-  FlockYouScanner::setGpsProvider(&flockyou_gps_snapshot);
+  FlockYouScanner::setGpsProvider(&flockyouGpsSnapshot);
   FlockYouScanner::loadPersisted();   // populate detection table from disk
 #endif
 

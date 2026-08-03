@@ -1,9 +1,9 @@
 #include "FlockYouScanner.h"
 
 #include <Arduino.h>
+#include <SPIFFS.h>
 #include <WiFi.h>
 #include <cstring>
-#include <SPIFFS.h>
 #include <esp_attr.h>
 #include <esp_coexist.h>
 #include <esp_wifi.h>
@@ -22,14 +22,15 @@ namespace FlockYouScanner
 #define AUTOSAVE_INTERVAL_MS 60000
 
 // Session file layout: header {magic, version, count} then `count` packed
-// FYDetection records back-to-back. Bump kFileVersion when FYDetection's
-// on-disk layout changes so a stale file is rejected instead of parsed as
-// garbage. Path is fixed under SPIFFS root.
-static const char kSessionFile[] = "/flockyou_session.dat";
-static const uint32_t kFileMagic = 0x4659534E;   // "FYSN"
+// FYDetection records back-to-back. Bump SESSION_FILE_VERSION when
+// FYDetection's on-disk layout changes so a stale file is rejected instead
+// of parsed as garbage. Path is fixed under SPIFFS root.
+// static const (not #define) so the write calls below can take addresses.
+static const char     SESSION_FILE_PATH[] = "/flockyou_session.dat";
+static const uint32_t SESSION_FILE_MAGIC  = 0x4659534E;   // "FYSN"
 // v2: MAC stored as 6 raw bytes (was char[18]); firstSeen dropped (was unused
 // downstream); struct packed to eliminate padding written to disk.
-static const uint8_t kFileVersion = 2;
+static const uint8_t  SESSION_FILE_VERSION = 2;
 
 // IE-signature fingerprint of the Flock camera Wi-Fi stack (LiteON module).
 // Comma-separated fragment list: non-vendor IEs by decimal tag id, vendor IEs
@@ -98,14 +99,14 @@ static GpsSnapshotFn gpsProvider = nullptr;
 // torn file and leave sessionDirty set so the next opportunity retries.
 static bool writeSessionFile()
 {
-    File f = SPIFFS.open(kSessionFile, "w");
+    File f = SPIFFS.open(SESSION_FILE_PATH, "w");
     if (!f) {
         Serial.println("[flockyou] session save FAIL (open)");
         return false;
     }
     uint16_t count = (uint16_t)detTableCount;
-    bool ok = (f.write((const uint8_t *)&kFileMagic, 4) == 4
-            && f.write(&kFileVersion, 1) == 1
+    bool ok = (f.write((const uint8_t *)&SESSION_FILE_MAGIC, 4) == 4
+            && f.write(&SESSION_FILE_VERSION, 1) == 1
             && f.write((const uint8_t *)&count, 2) == 2);
     for (int i = 0; ok && i < detTableCount; i++) {
         ok = (f.write((const uint8_t *)&detTable[i], sizeof(FYDetection))
@@ -114,7 +115,7 @@ static bool writeSessionFile()
     f.close();
     if (!ok) {
         Serial.println("[flockyou] session save FAIL (write) - removing torn file");
-        SPIFFS.remove(kSessionFile);
+        SPIFFS.remove(SESSION_FILE_PATH);
         return false;
     }
     sessionDirty = false;
@@ -131,6 +132,11 @@ static size_t dedupeIdx = 0;
 
 static bool active = false;
 static bool driverInitialized = false;
+// Pipeline instrumentation — surfaces on the FLOCKYOU e-ink page so drive
+// tests can spot where the pipeline is losing hits. All incremented from
+// sniffCb (ISR-ish WiFi RX task); 32-bit writes on Xtensa are atomic.
+static volatile uint32_t ouiHits = 0;
+static volatile uint32_t sigMatches = 0;
 static uint8_t chNow = HOP_CHANNELS[0];
 static size_t chIdx = 0;
 static uint32_t lastHop = 0;
@@ -222,8 +228,8 @@ static void IRAM_ATTR hexNibbles(char *dst, const uint8_t *b, int n)
 // stack). Used to spot real IE boundaries inside corrupted/overflow TLV runs.
 static bool IRAM_ATTR liteonVendorAt(const uint8_t *ies, int len, int pos)
 {
-    return pos + 9 <= len && ies[pos] == IE_VENDOR && ies[pos + 1] == 7 && ies[pos + 2] == 0x50 && ies[pos + 3] == 0x6f &&
-           ies[pos + 4] == 0x9a;
+    return pos + 9 <= len && ies[pos] == IE_VENDOR && ies[pos + 1] == 7
+        && ies[pos + 2] == 0x50 && ies[pos + 3] == 0x6f && ies[pos + 4] == 0x9a;
 }
 
 // Scan up to 32 bytes past a bogus TLV header for a real LiteON vendor IE.
@@ -284,15 +290,8 @@ static bool IRAM_ATTR sigAppend(char *out, size_t cap, size_t *pos, const char *
 
 static bool IRAM_ATTR sigAppendTag(char *out, size_t cap, size_t *pos, uint8_t id)
 {
-    // Inline uint→decimal avoids pulling snprintf (in flash) from an
-    // IRAM path. Cache-disable windows (OTA, SPI bg ops) would otherwise
-    // stall the WiFi RX task.
-    char buf[4];   // "255\0"
-    int n = 0;
-    if (id >= 100) { buf[n++] = '0' + (id / 100); id %= 100; }
-    if (id >= 10 || n > 0) { buf[n++] = '0' + (id / 10); id %= 10; }
-    buf[n++] = '0' + id;
-    buf[n] = '\0';
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%u", (unsigned)id);
     return sigAppend(out, cap, pos, buf);
 }
 
@@ -362,30 +361,23 @@ static bool IRAM_ATTR buildSigFromIes(const uint8_t *ies, int len, char *out, si
 
 // Normalize signature to "2,12,127,<rest from LiteON anchor>" when the LiteON
 // vendor prefix is present but leading tags were truncated by parse skew.
-// Uses memcpy instead of snprintf so the IRAM path doesn't touch flash.
 static void IRAM_ATTR canonicalizeSig(char *sig, size_t cap)
 {
-    if (!sig || cap < 10)
+    if (!sig || cap < 8)
         return;
-    static const char kPrefix[] = "2,12,127,";
-    const size_t kPrefixLen = sizeof(kPrefix) - 1;   // 9
-    if (strncmp(sig, kPrefix, kPrefixLen) == 0 && strstr(sig, FLOCK_LITEON_IE_SIG_PREFIX) != nullptr)
+    if (strncmp(sig, "2,12,127,", 9) == 0 && strstr(sig, FLOCK_LITEON_IE_SIG_PREFIX) != nullptr)
         return;
     const char *anchor = strstr(sig, FLOCK_LITEON_IE_SIG_PREFIX);
     if (!anchor)
         return;
-    size_t anchorLen = strlen(anchor);
-    if (kPrefixLen + anchorLen + 1 > cap)
-        return;
-    char tmp[64];   // longer than any legal signature we accept
-    if (kPrefixLen + anchorLen + 1 > sizeof(tmp))
-        return;
-    memcpy(tmp, kPrefix, kPrefixLen);
-    memcpy(tmp + kPrefixLen, anchor, anchorLen + 1); // includes NUL
-    memcpy(sig, tmp, kPrefixLen + anchorLen + 1);
+    char tmp[128];
+    int n = snprintf(tmp, sizeof(tmp), "2,12,127,%s", anchor);
+    if (n > 0 && (size_t)n < cap)
+        memcpy(sig, tmp, (size_t)n + 1);
 }
 
-static bool IRAM_ATTR pickBetterSig(const char *a, bool aComplete, const char *b, bool bComplete, char *out, size_t cap)
+static bool IRAM_ATTR pickBetterSig(const char *a, bool aComplete, const char *b, bool bComplete,
+                                    char *out, size_t cap)
 {
     if (!a[0] && !b[0])
         return false;
@@ -412,21 +404,22 @@ static bool IRAM_ATTR pickBetterSig(const char *a, bool aComplete, const char *b
 }
 
 // Build fingerprint from full body AND from body+2 (skip leading empty SSID IE
-// pair), merge, canonicalize, write to out. Buffer sizes are tight (target
-// signature is 53 chars) because the WiFi RX task stack is only ~3 KB.
+// pair), merge, canonicalize, write to out. Buffer sizes match upstream
+// verbatim — 64B was too tight to guarantee capture of real-world pre-
+// canonical sig lengths on hardware other than upstream's drive-tested rig.
 static bool IRAM_ATTR buildSigFromProbeBody(const uint8_t *body, int bodyLen, char *out, size_t cap)
 {
     if (!body || bodyLen < 2 || !out || cap < 16)
         return false;
-    char sigA[64] = {0};
-    char sigB[64] = {0};
+    char sigA[128] = {0};
+    char sigB[128] = {0};
     bool completeA = false, completeB = false;
     bool okA = buildSigFromIes(body, bodyLen, sigA, sizeof(sigA), &completeA);
     bool okB = false;
     if (bodyLen >= 2 && body[0] == 0 && body[1] == 0) {
         okB = buildSigFromIes(body + 2, bodyLen - 2, sigB, sizeof(sigB), &completeB);
     }
-    char merged[64] = {0};
+    char merged[128] = {0};
     if (!pickBetterSig(okA ? sigA : "", completeA, okB ? sigB : "", completeB, merged, sizeof(merged)))
         return false;
     canonicalizeSig(merged, sizeof(merged));
@@ -444,10 +437,13 @@ static bool IRAM_ATTR sigMatchesFlockPrimary(const char *sig)
 // the driver's occasional 4-byte-trailer skew.
 static bool IRAM_ATTR probeBodyMatchesFlockPrimary(const uint8_t *body, int bodyLen)
 {
-    char ieSig[64];
-    if (buildSigFromProbeBody(body, bodyLen, ieSig, sizeof(ieSig)) && sigMatchesFlockPrimary(ieSig))
+    char ieSig[128];
+    if (buildSigFromProbeBody(body, bodyLen, ieSig, sizeof(ieSig))
+        && sigMatchesFlockPrimary(ieSig))
         return true;
-    if (bodyLen > 4 && buildSigFromProbeBody(body, bodyLen - 4, ieSig, sizeof(ieSig)) && sigMatchesFlockPrimary(ieSig))
+    if (bodyLen > 4
+        && buildSigFromProbeBody(body, bodyLen - 4, ieSig, sizeof(ieSig))
+        && sigMatchesFlockPrimary(ieSig))
         return true;
     return false;
 }
@@ -468,6 +464,7 @@ static void IRAM_ATTR sniffCb(void *buf, wifi_promiscuous_pkt_type_t type)
         return;
     if (!matchOui(hdr->addr2))
         return;
+    ouiHits++;   // survived RSSI floor + Flock-adjacent OUI
 
     uint8_t fc0 = hdr->frame_ctrl & 0xFF;
     uint8_t ftype = (fc0 >> 2) & 0x03;
@@ -492,6 +489,7 @@ static void IRAM_ATTR sniffCb(void *buf, wifi_promiscuous_pkt_type_t type)
 
     if (!probeBodyMatchesFlockPrimary(body, bodyLen))
         return;
+    sigMatches++;   // passed the full pipeline — actual Flock probe
 
     uint8_t ch = (uint8_t)pkt->rx_ctrl.channel;
     enqueue(hdr->addr2, rssi, ch);
@@ -644,6 +642,8 @@ bool start(DetectionSink cb, CoexBias initial_bias)
     // preserved — it's the persisted history, cleared only via clearHistory().
     memset((void *)dedupeTable, 0, sizeof(dedupeTable));
     dedupeIdx = 0;
+    ouiHits = 0;
+    sigMatches = 0;
     portENTER_CRITICAL(&queueMux);
     alertHead = alertTail = 0;
     portEXIT_CRITICAL(&queueMux);
@@ -750,9 +750,9 @@ bool loadPersisted()
         return false;
     }
     loadPersistedCalled = true;
-    if (!SPIFFS.exists(kSessionFile))
+    if (!SPIFFS.exists(SESSION_FILE_PATH))
         return false;
-    File f = SPIFFS.open(kSessionFile, "r");
+    File f = SPIFFS.open(SESSION_FILE_PATH, "r");
     if (!f)
         return false;
     uint32_t magic = 0;
@@ -761,8 +761,8 @@ bool loadPersisted()
     if (f.read((uint8_t *)&magic, 4) != 4
         || f.read(&version, 1) != 1
         || f.read((uint8_t *)&count, 2) != 2
-        || magic != kFileMagic
-        || version != kFileVersion) {
+        || magic != SESSION_FILE_MAGIC
+        || version != SESSION_FILE_VERSION) {
         f.close();
         return false;
     }
@@ -809,8 +809,8 @@ void clearHistory()
     // clearing mid-scan).
     memset((void *)dedupeTable, 0, sizeof(dedupeTable));
     dedupeIdx = 0;
-    if (SPIFFS.exists(kSessionFile))
-        SPIFFS.remove(kSessionFile);
+    if (SPIFFS.exists(SESSION_FILE_PATH))
+        SPIFFS.remove(SESSION_FILE_PATH);
     sessionDirty = false;
     lastSaveMs = 0;
 }
@@ -827,7 +827,22 @@ size_t detectionCount()
 
 uint8_t currentChannel()
 {
-    return chNow;
+    // Return 0 when idle — "current channel" is meaningless while stopped;
+    // the UI treats 0 as "not on a channel right now".
+    return active ? chNow : 0;
+}
+
+uint32_t ouiHitsCount()     { return ouiHits; }
+uint32_t sigMatchesCount()  { return sigMatches; }
+
+size_t dedupeActiveCount(uint32_t now)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < DEDUPE_SLOTS; i++) {
+        if (dedupeTable[i].ts != 0 && (now - dedupeTable[i].ts) < ALERT_COOLDOWN_MS)
+            n++;
+    }
+    return n;
 }
 
 } // namespace FlockYouScanner

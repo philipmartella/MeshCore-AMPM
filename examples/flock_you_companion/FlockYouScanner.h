@@ -57,6 +57,17 @@ bool isRunning();
 size_t detectionCount();
 uint8_t currentChannel();
 
+// Pipeline instrumentation — reset on start(). Useful for surfacing
+// per-stage visibility on a UI: ouiHits = MGMT frames that passed the
+// RSSI floor and had a Flock-adjacent OUI; sigMatches = subset of those
+// that also matched the full IE signature.
+uint32_t ouiHitsCount();
+uint32_t sigMatchesCount();
+
+// Number of MACs currently in the 5s per-MAC alert-cooldown table (0..8).
+// Snapshot at call time. Pass current millis().
+size_t dedupeActiveCount(uint32_t now_ms);
+
 // Runtime coex adjustment. No-op if scanner isn't active.
 void setCoexBias(CoexBias bias);
 
