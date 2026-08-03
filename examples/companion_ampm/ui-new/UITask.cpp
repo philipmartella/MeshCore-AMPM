@@ -115,6 +115,11 @@ class HomeScreen : public UIScreen {
   uint8_t _page;
   bool _shutdown_init;
   AdvertPath recent[UI_RECENT_LIST_SIZE];
+  // Channel utilization = delta airtime / delta wall-clock since the
+  // previous render. On e-ink the ~5s render cadence smooths noisy
+  // sub-second bursts naturally. _prev_airtime_ms=0 marks "first sample".
+  uint32_t _prev_airtime = 0;
+  uint32_t _prev_airtime_ms = 0;
 
 
   void renderBatteryIndicator(DisplayDriver& display, uint16_t batteryMilliVolts) {
@@ -277,24 +282,76 @@ public:
         display.print(tmp);
       }
     } else if (_page == HomePage::RADIO) {
-      display.setColor(DisplayDriver::YELLOW);
+      display.setColor(DisplayDriver::LIGHT);
       display.setTextSize(1);
-      // freq / sf
-      display.setCursor(0, 20);
-      sprintf(tmp, "FQ: %06.3f   SF: %d", _node_prefs->freq, _node_prefs->sf);
-      display.print(tmp);
 
-      display.setCursor(0, 31);
-      sprintf(tmp, "BW: %03.2f     CR: %d", _node_prefs->bw, _node_prefs->cr);
-      display.print(tmp);
+      // --- Channel utilization bar ---
+      // total_air_time (Dispatcher.cpp:88) is TX-only; rx_air_time is
+      // RX-only. Sum = total channel-busy time observed by this node.
+      // Percentage is the delta since the last render divided by the
+      // wall-clock delta.
+      uint32_t airtime_now = the_mesh.getTotalAirTime() + the_mesh.getReceiveAirTime();
+      uint32_t now_ms = millis();
+      int chan_util_pct = 0;
+      if (_prev_airtime_ms != 0) {
+        uint32_t delta_air = airtime_now - _prev_airtime;
+        uint32_t delta_ms  = now_ms - _prev_airtime_ms;
+        if (delta_ms > 0) {
+          chan_util_pct = (int)((delta_air * 100) / delta_ms);
+          if (chan_util_pct > 100) chan_util_pct = 100;
+          if (chan_util_pct < 0)   chan_util_pct = 0;
+        }
+      }
+      _prev_airtime    = airtime_now;
+      _prev_airtime_ms = now_ms;
 
-      // tx power,  noise floor
-      display.setCursor(0, 42);
-      sprintf(tmp, "TX: %ddBm", _node_prefs->tx_power_dbm);
-      display.print(tmp);
-      display.setCursor(0, 53);
-      sprintf(tmp, "Noise floor: %d", radio_driver.getNoiseFloor());
-      display.print(tmp);
+      int y = 16;
+      display.drawTextLeftAlign(0, y, "ChanUtil");
+      // Bar sized to fit between the label and the percentage suffix.
+      // 1px extra padding above (bar_y = y+2) and taller (10px) to give
+      // the bar visual weight against the label text on either side.
+      const int bar_x = 52;
+      const int bar_y = y + 2;
+      const int bar_w = 48;
+      const int bar_h = 10;
+      display.drawRect(bar_x, bar_y, bar_w, bar_h);
+      int fill_w = (chan_util_pct * (bar_w - 2)) / 100;
+      display.fillRect(bar_x + 1, bar_y + 1, fill_w, bar_h - 2);
+      sprintf(tmp, "%d%%", chan_util_pct);
+      display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+      // --- Radio detail rows (left label / right value, one per line) ---
+      // 8px padding after the ChanUtil row (bar ends at y=27, first row
+      // at y=36 = 8px gap). Row spacing 11 = 8px font + 3px separation.
+      y = 36;
+      display.drawTextLeftAlign(0, y, "Freq");
+      sprintf(tmp, "%.3f", _node_prefs->freq);
+      display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+      y += 11;
+      display.drawTextLeftAlign(0, y, "Spreading Factor");
+      sprintf(tmp, "%d", _node_prefs->sf);
+      display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+      y += 11;
+      display.drawTextLeftAlign(0, y, "Bandwidth");
+      sprintf(tmp, "%.2f", _node_prefs->bw);
+      display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+      y += 11;
+      display.drawTextLeftAlign(0, y, "Coding Rate");
+      sprintf(tmp, "%d", _node_prefs->cr);
+      display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+      y += 11;
+      display.drawTextLeftAlign(0, y, "TX Power");
+      sprintf(tmp, "%d dBm", _node_prefs->tx_power_dbm);
+      display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+      y += 11;
+      display.drawTextLeftAlign(0, y, "Noise Floor");
+      sprintf(tmp, "%d", radio_driver.getNoiseFloor());
+      display.drawTextRightAlign(display.width() - 1, y, tmp);
     } else if (_page == HomePage::BLUETOOTH) {
       display.setColor(DisplayDriver::GREEN);
       display.drawXbm((display.width() - 32) / 2, 18,
@@ -448,13 +505,13 @@ public:
       display.setColor(running ? DisplayDriver::GREEN : DisplayDriver::RED);
       display.drawTextRightAlign(display.width() - 1, y, status_txt);
 
-      y += 10;
+      y += 11;
       display.setColor(DisplayDriver::LIGHT);
       display.drawTextLeftAlign(0, y, "Channel");
       sprintf(tmp, "%u", (unsigned)FlockYouScanner::currentChannel());
       display.drawTextRightAlign(display.width() - 1, y, tmp);
 
-      y += 10;
+      y += 11;
       display.drawTextLeftAlign(0, y, "Detections");
       sprintf(tmp, "%u", (unsigned)FlockYouScanner::detectionCount());
       display.drawTextRightAlign(display.width() - 1, y, tmp);
@@ -464,7 +521,7 @@ public:
       //   o == 0        → no Flock-adjacent OUIs seen (no cameras in range)
       //   o > 0, s == 0 → OUI hits but sig didn't match — real cameras
       //                   emitting a sig variant we don't recognise.
-      y += 10;
+      y += 11;
       sprintf(tmp, "o:%u s:%u",
               (unsigned)FlockYouScanner::ouiHitsCount(),
               (unsigned)FlockYouScanner::sigMatchesCount());
