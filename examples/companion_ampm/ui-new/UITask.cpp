@@ -368,26 +368,52 @@ public:
       display.drawTextCentered(display.width() / 2, 64 - 11, "advert: " PRESS_LABEL);
 #if ENV_INCLUDE_GPS == 1
     } else if (_page == HomePage::GPS) {
-      display.setColor(DisplayDriver::LIGHT);
-      display.setTextSize(1);
-
       LocationProvider* nmea = sensors.getLocationProvider();
       bool gps_state = _task->getGPSState();
 
+      // Big centred header — GPS OFF when disabled in prefs, else NO
+      // FIX / NO BEARING / cardinal in priority order. Mirrors the MSG
+      // (FIRST page) and Visible (FLOCKYOU page) style.
+      const char *header;
+      if (!gps_state) {
+        header = "GPS OFF";
+      } else if (nmea == NULL || !nmea->isValid()) {
+        header = "NO FIX";
+      } else {
+        long course_mdeg = nmea->getCourse();
+        if (course_mdeg == LONG_MIN) {
+          header = "NO BEARING";
+        } else {
+          long course_deg = course_mdeg / 1000;
+          static const char *CARDINAL[] = {"N", "NE", "E", "SE",
+                                           "S", "SW", "W", "NW"};
+          int idx = (int)(((course_deg + 23) / 45) % 8);
+          if (idx < 0) idx += 8;
+          header = CARDINAL[idx];
+        }
+      }
+      display.setColor(DisplayDriver::YELLOW);
+      display.setTextSize(2);
+      display.drawTextCentered(display.width() / 2, 20, header);
+
+      // Field list below the header.
+      display.setTextSize(1);
+      display.setColor(DisplayDriver::LIGHT);
+
       // GPS on/off state — hw/sw override annotated when the physical
       // switch and the software preference disagree.
-      int y = 16;
+      int y = 42;
       display.drawTextLeftAlign(0, y, "GPS");
       const char* state_txt;
 #ifdef PIN_GPS_SWITCH
       bool hw_gps_state = digitalRead(PIN_GPS_SWITCH);
       if (gps_state != hw_gps_state) {
-        state_txt = gps_state ? "Off (hw)" : "Off (sw)";
+        state_txt = gps_state ? "OFF (HW)" : "OFF (SW)";
       } else {
-        state_txt = gps_state ? "On" : "Off";
+        state_txt = gps_state ? "ON" : "OFF";
       }
 #else
-      state_txt = gps_state ? "On" : "Off";
+      state_txt = gps_state ? "ON" : "OFF";
 #endif
       display.drawTextRightAlign(display.width() - 1, y, state_txt);
 
@@ -395,11 +421,6 @@ public:
         y += 11;
         display.drawTextLeftAlign(0, y, "Can't access GPS");
       } else {
-        y += 11;
-        display.drawTextLeftAlign(0, y, "Fix");
-        display.drawTextRightAlign(display.width() - 1, y,
-                                   nmea->isValid() ? "Yes" : "No");
-
         y += 11;
         display.drawTextLeftAlign(0, y, "Satellites");
         sprintf(tmp, "%d", nmea->satellitesCount());
@@ -420,20 +441,17 @@ public:
         sprintf(tmp, "%.2f m", nmea->getAltitude() / 1000.);
         display.drawTextRightAlign(display.width() - 1, y, tmp);
 
+        // Speed from NMEA RMC. MicroNMEA stores as knots × 1000; convert
+        // to mph (× 1.15078). LONG_MIN treated as 0.0 mph so the row
+        // formatting stays consistent (value + unit) at all times.
         y += 11;
-        display.drawTextLeftAlign(0, y, "Bearing");
-        long course_mdeg = nmea->getCourse();
-        if (course_mdeg == LONG_MIN) {
-          display.drawTextRightAlign(display.width() - 1, y, "n/a");
-        } else {
-          long course_deg = course_mdeg / 1000;
-          static const char *CARDINAL[] = {"N", "NE", "E", "SE",
-                                           "S", "SW", "W", "NW"};
-          int idx = (int)(((course_deg + 23) / 45) % 8);
-          if (idx < 0) idx += 8;
-          sprintf(tmp, "%s %ld", CARDINAL[idx], course_deg);
-          display.drawTextRightAlign(display.width() - 1, y, tmp);
-        }
+        display.drawTextLeftAlign(0, y, "Speed");
+        long speed_raw = nmea->getSpeed();
+        double speed_mph = (speed_raw == LONG_MIN)
+            ? 0.0
+            : (speed_raw / 1000.) * 1.15078;
+        sprintf(tmp, "%.1f mph", speed_mph);
+        display.drawTextRightAlign(display.width() - 1, y, tmp);
       }
 #endif
 #if UI_SENSORS_PAGE == 1
