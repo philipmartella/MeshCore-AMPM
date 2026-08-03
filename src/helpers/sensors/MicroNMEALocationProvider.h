@@ -123,6 +123,10 @@ public :
     }
     long satellitesCount() override { return nmea.getNumSatellites(); }
     bool isValid() override { return nmea.isValid(); }
+    // Both are LONG_MIN in MicroNMEA when the field hasn't been parsed
+    // (no RMC yet, stationary, etc.) — matches the base-class contract.
+    long getCourse() override { return nmea.getCourse(); }
+    long getSpeed() override { return nmea.getSpeed(); }
 
     long getTimestamp() override { 
         DateTime dt(nmea.getYear(), nmea.getMonth(),nmea.getDay(),nmea.getHour(),nmea.getMinute(),nmea.getSecond());
