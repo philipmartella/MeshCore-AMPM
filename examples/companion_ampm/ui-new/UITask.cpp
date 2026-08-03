@@ -438,7 +438,7 @@ public:
       display.drawTextRightAlign(display.width() - 1, y, tmp);
 
       y += 10;
-      display.drawTextLeftAlign(0, y, "Hits");
+      display.drawTextLeftAlign(0, y, "Detections");
       sprintf(tmp, "%u", (unsigned)FlockYouScanner::detectionCount());
       display.drawTextRightAlign(display.width() - 1, y, tmp);
 
