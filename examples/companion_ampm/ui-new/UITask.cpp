@@ -126,8 +126,9 @@ class HomeScreen : public UIScreen {
     // Icon lives inside the inverted top status bar — draw in DARK so
     // pixels punch through the LIGHT-filled bar (visible as paper/white
     // on the ink/black bar). Icon height shrunk to 8 to fit inside the
-    // 12px bar with 2px padding above and below.
-    int iconWidth = 24;
+    // 12px bar with 2px padding above and below. Width 14 gives a 10px
+    // inner fill area = 10% per pixel, one-to-one with the percentage.
+    int iconWidth = 14;
     int iconHeight = 8;
     int iconX = display.width() - iconWidth - 5;
     int iconY = 2;
