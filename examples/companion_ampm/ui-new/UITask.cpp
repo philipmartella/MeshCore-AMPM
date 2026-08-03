@@ -10,6 +10,9 @@
   // Defined in MyMesh.cpp; shared sink for the UI toggle path.
   extern void onFlockYouDetection(const FlockYouScanner::Detection &d);
 #endif
+// Defined in main.cpp; SPIFFS-backed DataStore reused for the SHUTDOWN
+// page's storage usage bar.
+extern DataStore store;
 
 #ifndef AUTO_OFF_MILLIS
   #define AUTO_OFF_MILLIS     15000   // 15 seconds
@@ -534,7 +537,44 @@ public:
         display.drawTextCentered(display.width() / 2, 34, "hibernating...");
       } else {
         display.drawXbm((display.width() - 32) / 2, 18, power_icon, 32, 32);
-        display.drawTextCentered(display.width() / 2, 64 - 11, "hibernate:" PRESS_LABEL);
+
+        // Heap and storage usage bars — match the RADIO ChanUtil bar
+        // styling for visual consistency. Both show USED percentage.
+        display.setColor(DisplayDriver::LIGHT);
+        const int bar_x = 52;
+        const int bar_w = 48;
+        const int bar_h = 10;
+
+        int y = 54;
+#ifdef ESP32
+        {
+          uint32_t total = ESP.getHeapSize();
+          uint32_t used_pct = (total > 0)
+              ? ((total - ESP.getFreeHeap()) * 100) / total : 0;
+          display.drawTextLeftAlign(0, y, "Heap");
+          display.drawRect(bar_x, y + 2, bar_w, bar_h);
+          int fill_w = ((int)used_pct * (bar_w - 2)) / 100;
+          display.fillRect(bar_x + 1, y + 3, fill_w, bar_h - 2);
+          sprintf(tmp, "%u%%", (unsigned)used_pct);
+          display.drawTextRightAlign(display.width() - 1, y, tmp);
+        }
+#endif
+
+        y = 66;
+        {
+          uint32_t used  = store.getStorageUsedKb();
+          uint32_t total = store.getStorageTotalKb();
+          uint32_t used_pct = (total > 0) ? (used * 100) / total : 0;
+          display.drawTextLeftAlign(0, y, "Storage");
+          display.drawRect(bar_x, y + 2, bar_w, bar_h);
+          int fill_w = ((int)used_pct * (bar_w - 2)) / 100;
+          display.fillRect(bar_x + 1, y + 3, fill_w, bar_h - 2);
+          sprintf(tmp, "%u%%", (unsigned)used_pct);
+          display.drawTextRightAlign(display.width() - 1, y, tmp);
+        }
+
+        display.setColor(DisplayDriver::GREEN);
+        display.drawTextCentered(display.width() / 2, 84, "hibernate: " PRESS_LABEL);
       }
     }
     return 5000;   // next render after 5000 ms
