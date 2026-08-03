@@ -225,14 +225,17 @@ public:
     // Page-indicator dots moved to the bottom of the screen (was y=14
     // just below the status area). Frees the top and gives each page's
     // main content the full vertical space below the status bar.
+    // Non-current dots bumped from 1x1 to 2x2 — a single pixel is
+    // basically invisible on the e-ink at its 1.5625x scaling.
+    // Current-page dot stays at 3x3 filled for a clear visual pop.
     display.setColor(DisplayDriver::LIGHT);
     int y = display.height() - 3;
     int x = display.width() / 2 - 5 * (HomePage::Count-1);
     for (uint8_t i = 0; i < HomePage::Count; i++, x += 10) {
       if (i == _page) {
-        display.fillRect(x-1, y-1, 3, 3);
+        display.fillRect(x-2, y-2, 4, 4);
       } else {
-        display.fillRect(x, y, 1, 1);
+        display.fillRect(x-1, y-1, 2, 2);
       }
     }
 
