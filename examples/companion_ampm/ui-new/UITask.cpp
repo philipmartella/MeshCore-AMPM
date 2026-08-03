@@ -402,20 +402,30 @@ public:
 #endif
 #ifdef ESP32
     } else if (_page == HomePage::FLOCKYOU) {
-      display.setTextSize(1);
       bool running = FlockYouScanner::isRunning();
-      // Status label reflects coex bias: SNIFF HIGH when BT is off (WiFi
-      // gets radio priority for max probe capture); SNIFF LOW when BT is
-      // up (we cede time to keep the phone link alive). Diagnostic value:
-      // if drive-test yields no hits, glance here to confirm state.
+
+      // Big centred "Visible: N" header — mirrors the MSG count style on
+      // the FIRST home page. Approximates "how many Flock cameras are
+      // within earshot right now" (MACs currently in the 5s cooldown).
+      display.setColor(DisplayDriver::YELLOW);
+      display.setTextSize(2);
+      sprintf(tmp, "Visible: %u",
+              (unsigned)FlockYouScanner::dedupeActiveCount(millis()));
+      display.drawTextCentered(display.width() / 2, 20, tmp);
+
+      // Field list below the header.
+      display.setTextSize(1);
       const char *status_txt;
       if (!running) {
         status_txt = "OFF";
       } else {
+        // SNIFF HIGH when BT is off (WiFi gets radio priority for max
+        // probe capture); SNIFF LOW when BT is up (we cede time to keep
+        // the phone link alive).
         status_txt = _task->isSerialEnabled() ? "SNIFF LOW" : "SNIFF HIGH";
       }
 
-      int y = 20;
+      int y = 42;
       display.setColor(DisplayDriver::LIGHT);
       display.drawTextLeftAlign(0, y, "FlockYou");
       display.setColor(running ? DisplayDriver::GREEN : DisplayDriver::RED);
@@ -430,13 +440,6 @@ public:
       y += 10;
       display.drawTextLeftAlign(0, y, "Hits");
       sprintf(tmp, "%u", (unsigned)FlockYouScanner::detectionCount());
-      display.drawTextRightAlign(display.width() - 1, y, tmp);
-
-      // "Visible" = MACs currently in the 5s alert-cooldown table (max 8).
-      // Approximates "how many cameras are within earshot right now".
-      y += 10;
-      display.drawTextLeftAlign(0, y, "Visible");
-      sprintf(tmp, "%u", (unsigned)FlockYouScanner::dedupeActiveCount(millis()));
       display.drawTextRightAlign(display.width() - 1, y, tmp);
 
       // Pipeline diagnostics row — o = Flock-adjacent OUI matches,
