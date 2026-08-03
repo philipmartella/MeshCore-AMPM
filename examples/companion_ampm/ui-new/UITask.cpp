@@ -368,41 +368,57 @@ public:
       display.drawTextCentered(display.width() / 2, 64 - 11, "advert: " PRESS_LABEL);
 #if ENV_INCLUDE_GPS == 1
     } else if (_page == HomePage::GPS) {
+      display.setColor(DisplayDriver::LIGHT);
+      display.setTextSize(1);
+
       LocationProvider* nmea = sensors.getLocationProvider();
-      char buf[50];
-      int y = 18;
       bool gps_state = _task->getGPSState();
+
+      // GPS on/off state — hw/sw override annotated when the physical
+      // switch and the software preference disagree.
+      int y = 16;
+      display.drawTextLeftAlign(0, y, "GPS");
+      const char* state_txt;
 #ifdef PIN_GPS_SWITCH
       bool hw_gps_state = digitalRead(PIN_GPS_SWITCH);
       if (gps_state != hw_gps_state) {
-        strcpy(buf, gps_state ? "gps off(hw)" : "gps off(sw)");
+        state_txt = gps_state ? "Off (hw)" : "Off (sw)";
       } else {
-        strcpy(buf, gps_state ? "gps on" : "gps off");
+        state_txt = gps_state ? "On" : "Off";
       }
 #else
-      strcpy(buf, gps_state ? "gps on" : "gps off");
+      state_txt = gps_state ? "On" : "Off";
 #endif
-      display.drawTextLeftAlign(0, y, buf);
+      display.drawTextRightAlign(display.width() - 1, y, state_txt);
+
       if (nmea == NULL) {
-        y = y + 12;
+        y += 11;
         display.drawTextLeftAlign(0, y, "Can't access GPS");
       } else {
-        strcpy(buf, nmea->isValid()?"fix":"no fix");
-        display.drawTextRightAlign(display.width()-1, y, buf);
-        y = y + 12;
-        display.drawTextLeftAlign(0, y, "sat");
-        sprintf(buf, "%d", nmea->satellitesCount());
-        display.drawTextRightAlign(display.width()-1, y, buf);
-        y = y + 12;
-        display.drawTextLeftAlign(0, y, "pos");
-        sprintf(buf, "%.4f %.4f",
-          nmea->getLatitude()/1000000., nmea->getLongitude()/1000000.);
-        display.drawTextRightAlign(display.width()-1, y, buf);
-        y = y + 12;
-        display.drawTextLeftAlign(0, y, "alt");
-        sprintf(buf, "%.2f", nmea->getAltitude()/1000.);
-        display.drawTextRightAlign(display.width()-1, y, buf);
-        y = y + 12;
+        y += 11;
+        display.drawTextLeftAlign(0, y, "Fix");
+        display.drawTextRightAlign(display.width() - 1, y,
+                                   nmea->isValid() ? "Yes" : "No");
+
+        y += 11;
+        display.drawTextLeftAlign(0, y, "Satellites");
+        sprintf(tmp, "%d", nmea->satellitesCount());
+        display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+        y += 11;
+        display.drawTextLeftAlign(0, y, "Latitude");
+        sprintf(tmp, "%.4f", nmea->getLatitude() / 1000000.);
+        display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+        y += 11;
+        display.drawTextLeftAlign(0, y, "Longitude");
+        sprintf(tmp, "%.4f", nmea->getLongitude() / 1000000.);
+        display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+        y += 11;
+        display.drawTextLeftAlign(0, y, "Altitude");
+        sprintf(tmp, "%.2f m", nmea->getAltitude() / 1000.);
+        display.drawTextRightAlign(display.width() - 1, y, tmp);
       }
 #endif
 #if UI_SENSORS_PAGE == 1
