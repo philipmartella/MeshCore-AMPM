@@ -123,12 +123,15 @@ class HomeScreen : public UIScreen {
     // to [0, 100].
     int batteryPercentage = mesh::batteryPercentageFromMillivolts(batteryMilliVolts);
 
-    // battery icon
+    // Icon lives inside the inverted top status bar — draw in DARK so
+    // pixels punch through the LIGHT-filled bar (visible as paper/white
+    // on the ink/black bar). Icon height shrunk to 8 to fit inside the
+    // 12px bar with 2px padding above and below.
     int iconWidth = 24;
-    int iconHeight = 10;
-    int iconX = display.width() - iconWidth - 5; // Position the icon near the top-right corner
-    int iconY = 0;
-    display.setColor(DisplayDriver::GREEN);
+    int iconHeight = 8;
+    int iconX = display.width() - iconWidth - 5;
+    int iconY = 2;
+    display.setColor(DisplayDriver::DARK);
 
     // battery outline
     display.drawRect(iconX, iconY, iconWidth, iconHeight);
@@ -140,11 +143,10 @@ class HomeScreen : public UIScreen {
     int fillWidth = (batteryPercentage * (iconWidth - 4)) / 100;
     display.fillRect(iconX + 2, iconY + 2, fillWidth, iconHeight - 4);
 
-    // show muted icon if buzzer is muted
+    // show muted icon if buzzer is muted (also DARK for inverted look)
 #ifdef PIN_BUZZER
     if (_task->isBuzzerQuiet()) {
-      display.setColor(DisplayDriver::RED);
-      display.drawXbm(iconX - 9, iconY + 1, muted_icon, 8, 8);
+      display.drawXbm(iconX - 9, iconY, muted_icon, 8, 8);
     }
 #endif
   }
@@ -189,19 +191,33 @@ public:
 
   int render(DisplayDriver& display) override {
     char tmp[80];
+
+    // Inverted status bar — ink-filled rect across the top with node
+    // name (left) and battery indicator (right) punched through in DARK
+    // pixels for a "polished" light-on-dark look. Bar height 12px fits
+    // 8px text with 2px padding above and below.
+    const int STATUS_BAR_H = 12;
+    display.setColor(DisplayDriver::LIGHT);
+    display.fillRect(0, 0, display.width(), STATUS_BAR_H);
+
     // node name
     display.setTextSize(1);
-    display.setColor(DisplayDriver::GREEN);
+    display.setColor(DisplayDriver::DARK);
     char filtered_name[sizeof(_node_prefs->node_name)];
     display.translateUTF8ToBlocks(filtered_name, _node_prefs->node_name, sizeof(filtered_name));
-    display.setCursor(0, 0);
+    // y=0 rather than y=2 — the display's y-scaling nudges characters
+    // down enough that a top-anchored cursor centres visually in the bar.
+    display.setCursor(2, 0);
     display.print(filtered_name);
 
-    // battery voltage
+    // battery indicator (draws in DARK too — see the method)
     renderBatteryIndicator(display, _task->getBattMilliVolts());
 
-    // curr page indicator
-    int y = 14;
+    // Page-indicator dots moved to the bottom of the screen (was y=14
+    // just below the status area). Frees the top and gives each page's
+    // main content the full vertical space below the status bar.
+    display.setColor(DisplayDriver::LIGHT);
+    int y = display.height() - 3;
     int x = display.width() / 2 - 5 * (HomePage::Count-1);
     for (uint8_t i = 0; i < HomePage::Count; i++, x += 10) {
       if (i == _page) {
