@@ -3,6 +3,12 @@
 #define PIN_VBAT_READ    8
 #define AREF_VOLTAGE            (3.0)
 #define ADC_MULTIPLIER (2.11F)
+// 11-point Open Circuit Voltage curve for the M5's 1S LiPo, in mV at
+// 100%, 90%, ..., 10%, 0%. Matches Meshtastic's ELECROW-ThinkNode-M5
+// variant's OCV_ARRAY — respects the non-linear LiPo discharge shape
+// so the gauge reading tracks actual remaining capacity instead of a
+// coarse linear voltage map.
+#define OCV_ARRAY 4100, 4050, 3990, 3890, 3800, 3720, 3630, 3530, 3420, 3300, 3100
 #define PIN_BUZZER 9
 #define PIN_VEXT_EN_ACTIVE HIGH
 #define PIN_VEXT_EN 46
