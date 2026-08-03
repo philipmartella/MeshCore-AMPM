@@ -419,6 +419,21 @@ public:
         display.drawTextLeftAlign(0, y, "Altitude");
         sprintf(tmp, "%.2f m", nmea->getAltitude() / 1000.);
         display.drawTextRightAlign(display.width() - 1, y, tmp);
+
+        y += 11;
+        display.drawTextLeftAlign(0, y, "Bearing");
+        long course_mdeg = nmea->getCourse();
+        if (course_mdeg == LONG_MIN) {
+          display.drawTextRightAlign(display.width() - 1, y, "n/a");
+        } else {
+          long course_deg = course_mdeg / 1000;
+          static const char *CARDINAL[] = {"N", "NE", "E", "SE",
+                                           "S", "SW", "W", "NW"};
+          int idx = (int)(((course_deg + 23) / 45) % 8);
+          if (idx < 0) idx += 8;
+          sprintf(tmp, "%s %ld", CARDINAL[idx], course_deg);
+          display.drawTextRightAlign(display.width() - 1, y, tmp);
+        }
       }
 #endif
 #if UI_SENSORS_PAGE == 1
