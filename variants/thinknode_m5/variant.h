@@ -2,7 +2,7 @@
 #define I2C_SDA 2
 #define PIN_VBAT_READ    8
 #define AREF_VOLTAGE            (3.0)
-#define ADC_MULTIPLIER (2.11F)
+#define ADC_MULTIPLIER (2.0F)   // matches Meshtastic's ELECROW-ThinkNode-M5 variant
 #define PIN_BUZZER 9
 #define PIN_VEXT_EN_ACTIVE HIGH
 #define PIN_VEXT_EN 46
