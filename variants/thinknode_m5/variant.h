@@ -7,6 +7,10 @@
 #define PIN_VEXT_EN_ACTIVE HIGH
 #define PIN_VEXT_EN 46
 #define PIN_USER_BTN 21
+// GPIO tied to VBUS presence via a voltage divider on the ThinkNode M5.
+// Read as INPUT — matches Meshtastic's ELECROW-ThinkNode-M5 variant's
+// EXT_PWR_DETECT default.
+#define EXT_PWR_DETECT 12
 //#define PIN_LED 3
 //#define PIN_STATUS_LED 1
 #define PIN_PWRBTN 14
