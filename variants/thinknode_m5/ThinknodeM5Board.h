@@ -16,6 +16,7 @@ public:
   void enterDeepSleep(uint32_t secs, int pin_wake_btn = -1);
   void powerOff() override;
   uint16_t getBattMilliVolts() override;
+  bool isExternalPowered() override;
   const char* getManufacturerName() const override ;
 
   void onBeforeTransmit() override {
