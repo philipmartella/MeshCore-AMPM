@@ -132,11 +132,6 @@ static size_t dedupeIdx = 0;
 
 static bool active = false;
 static bool driverInitialized = false;
-// Pipeline instrumentation — surfaces on the FLOCKYOU e-ink page so drive
-// tests can spot where the pipeline is losing hits. All incremented from
-// sniffCb (ISR-ish WiFi RX task); 32-bit writes on Xtensa are atomic.
-static volatile uint32_t ouiHits = 0;
-static volatile uint32_t sigMatches = 0;
 static uint8_t chNow = HOP_CHANNELS[0];
 static size_t chIdx = 0;
 static uint32_t lastHop = 0;
@@ -464,7 +459,6 @@ static void IRAM_ATTR sniffCb(void *buf, wifi_promiscuous_pkt_type_t type)
         return;
     if (!matchOui(hdr->addr2))
         return;
-    ouiHits++;   // survived RSSI floor + Flock-adjacent OUI
 
     uint8_t fc0 = hdr->frame_ctrl & 0xFF;
     uint8_t ftype = (fc0 >> 2) & 0x03;
@@ -489,7 +483,6 @@ static void IRAM_ATTR sniffCb(void *buf, wifi_promiscuous_pkt_type_t type)
 
     if (!probeBodyMatchesFlockPrimary(body, bodyLen))
         return;
-    sigMatches++;   // passed the full pipeline — actual Flock probe
 
     uint8_t ch = (uint8_t)pkt->rx_ctrl.channel;
     enqueue(hdr->addr2, rssi, ch);
@@ -642,8 +635,6 @@ bool start(DetectionSink cb, CoexBias initial_bias)
     // preserved — it's the persisted history, cleared only via clearHistory().
     memset((void *)dedupeTable, 0, sizeof(dedupeTable));
     dedupeIdx = 0;
-    ouiHits = 0;
-    sigMatches = 0;
     portENTER_CRITICAL(&queueMux);
     alertHead = alertTail = 0;
     portEXIT_CRITICAL(&queueMux);
@@ -832,8 +823,6 @@ uint8_t currentChannel()
     return active ? chNow : 0;
 }
 
-uint32_t ouiHitsCount()     { return ouiHits; }
-uint32_t sigMatchesCount()  { return sigMatches; }
 
 size_t dedupeActiveCount(uint32_t now)
 {

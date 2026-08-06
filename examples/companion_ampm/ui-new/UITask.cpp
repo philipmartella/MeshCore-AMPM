@@ -95,18 +95,18 @@ class HomeScreen : public UIScreen {
   enum HomePage {
     FIRST,
     RECENT,
-    RADIO,
-    BLUETOOTH,
-    ADVERT,
 #if ENV_INCLUDE_GPS == 1
     GPS,
-#endif
-#if UI_SENSORS_PAGE == 1
-    SENSORS,
 #endif
 #ifdef ESP32
     FLOCKYOU,
 #endif
+#if UI_SENSORS_PAGE == 1
+    SENSORS,
+#endif
+    RADIO,
+    ADVERT,
+    BLUETOOTH,
     SHUTDOWN,
     Count    // keep as last
   };
@@ -374,11 +374,20 @@ public:
       LocationProvider* nmea = sensors.getLocationProvider();
       bool gps_state = _task->getGPSState();
 
-      // Big centred header — GPS OFF when disabled in prefs, else NO
-      // FIX / NO BEARING / cardinal in priority order. Mirrors the MSG
-      // (FIRST page) and Visible (FLOCKYOU page) style.
+      // Big centred header — GPS OFF when disabled by EITHER the sw
+      // preference or the hw switch (both must be on for GPS to run),
+      // else NO FIX / NO BEARING / cardinal in priority order. Mirrors
+      // the MSG (FIRST page) and Visible (FLOCKYOU page) style.
+      bool gps_enabled = gps_state;
+#ifdef PIN_GPS_SWITCH
+      // Hardware switch overrides — LOW read means the physical switch
+      // is disabling GPS regardless of the software preference.
+      if (gps_enabled && digitalRead(PIN_GPS_SWITCH) == 0) {
+        gps_enabled = false;
+      }
+#endif
       const char *header;
-      if (!gps_state) {
+      if (!gps_enabled) {
         header = "GPS OFF";
       } else if (nmea == NULL || !nmea->isValid()) {
         header = "NO FIX";
@@ -570,17 +579,6 @@ public:
       display.drawTextLeftAlign(0, y, "Detections");
       sprintf(tmp, "%u", (unsigned)FlockYouScanner::detectionCount());
       display.drawTextRightAlign(display.width() - 1, y, tmp);
-
-      // Pipeline diagnostics row — o = Flock-adjacent OUI matches,
-      // s = full signature matches. During a drive-test:
-      //   o == 0        → no Flock-adjacent OUIs seen (no cameras in range)
-      //   o > 0, s == 0 → OUI hits but sig didn't match — real cameras
-      //                   emitting a sig variant we don't recognise.
-      y += 11;
-      sprintf(tmp, "o:%u s:%u",
-              (unsigned)FlockYouScanner::ouiHitsCount(),
-              (unsigned)FlockYouScanner::sigMatchesCount());
-      display.drawTextCentered(display.width() / 2, y, tmp);
 #endif
     } else if (_page == HomePage::SHUTDOWN) {
       display.setColor(DisplayDriver::GREEN);
