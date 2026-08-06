@@ -105,8 +105,6 @@ class HomeScreen : public UIScreen {
     SENSORS,
 #endif
     RADIO,
-    ADVERT,
-    BLUETOOTH,
     SHUTDOWN,
     Count    // keep as last
   };
@@ -251,15 +249,21 @@ public:
         display.setTextSize(1);
         display.drawTextCentered(display.width() / 2, 54, tmp);
       #endif
-      if (_task->hasConnection()) {
-        display.setColor(DisplayDriver::GREEN);
-        display.setTextSize(1);
-        display.drawTextCentered(display.width() / 2, 43, "< Connected >");
 
-      } else if (the_mesh.getBLEPin() != 0) { // BT pin
+      // BT/connection status — one small textSize-1 line at a fixed
+      // position regardless of state. Long-press on this page toggles
+      // BT (see handleInput below); the previous separate BLUETOOTH
+      // page has been folded into this one.
+      display.setTextSize(1);
+      if (!_task->isSerialEnabled()) {
         display.setColor(DisplayDriver::RED);
-        display.setTextSize(2);
-        sprintf(tmp, "Pin:%d", the_mesh.getBLEPin());
+        display.drawTextCentered(display.width() / 2, 43, "<bluetooth off>");
+      } else if (_task->hasConnection()) {
+        display.setColor(DisplayDriver::GREEN);
+        display.drawTextCentered(display.width() / 2, 43, "<connected>");
+      } else if (the_mesh.getBLEPin() != 0) {
+        display.setColor(DisplayDriver::RED);
+        sprintf(tmp, "<pin: %d>", the_mesh.getBLEPin());
         display.drawTextCentered(display.width() / 2, 43, tmp);
       }
     } else if (_page == HomePage::RECENT) {
@@ -358,17 +362,6 @@ public:
       display.drawTextLeftAlign(0, y, "Noise Floor");
       sprintf(tmp, "%d", radio_driver.getNoiseFloor());
       display.drawTextRightAlign(display.width() - 1, y, tmp);
-    } else if (_page == HomePage::BLUETOOTH) {
-      display.setColor(DisplayDriver::GREEN);
-      display.drawXbm((display.width() - 32) / 2, 18,
-          _task->isSerialEnabled() ? bluetooth_on : bluetooth_off,
-          32, 32);
-      display.setTextSize(1);
-      display.drawTextCentered(display.width() / 2, 64 - 11, "toggle: " PRESS_LABEL);
-    } else if (_page == HomePage::ADVERT) {
-      display.setColor(DisplayDriver::GREEN);
-      display.drawXbm((display.width() - 32) / 2, 18, advert_icon, 32, 32);
-      display.drawTextCentered(display.width() / 2, 64 - 11, "advert: " PRESS_LABEL);
 #if ENV_INCLUDE_GPS == 1
     } else if (_page == HomePage::GPS) {
       LocationProvider* nmea = sensors.getLocationProvider();
@@ -623,8 +616,6 @@ public:
           display.drawTextRightAlign(display.width() - 1, y, tmp);
         }
 
-        display.setColor(DisplayDriver::GREEN);
-        display.drawTextCentered(display.width() / 2, 84, "hibernate: " PRESS_LABEL);
       }
     }
     return 5000;   // next render after 5000 ms
@@ -642,15 +633,20 @@ public:
       }
       return true;
     }
-    if (c == KEY_ENTER && _page == HomePage::BLUETOOTH) {
-      if (_task->isSerialEnabled()) {  // toggle Bluetooth on/off
+    if (c == KEY_ENTER && _page == HomePage::FIRST) {
+      // BT toggle folded into FIRST — status line under "MSG: N"
+      // reflects the new state on the next render tick.
+      if (_task->isSerialEnabled()) {
         _task->disableSerial();
       } else {
         _task->enableSerial();
       }
       return true;
     }
-    if (c == KEY_ENTER && _page == HomePage::ADVERT) {
+    if (c == KEY_ENTER && _page == HomePage::RECENT) {
+      // Long-press on RECENT sends a self-advert (previously the
+      // dedicated ADVERT page's action; that page has been folded in
+      // here for semantic fit — both surfaces are about mesh presence).
       _task->notify(UIEventType::ack);
       if (the_mesh.advert()) {
         _task->showAlert("Advert sent!", 1000);

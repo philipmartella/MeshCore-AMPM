@@ -711,9 +711,18 @@ void stop()
     esp_wifi_set_promiscuous(false);
     // Restore default coex balancing now that we're not hammering the radio.
     esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+    // Fully tear down the WiFi driver so its ~30 KB of RX/TX buffers,
+    // stack, and internal state return to heap. Next start() pays the
+    // full init cost again (documented as ~100-200 ms on ESP32-S3) but
+    // reclaims memory for other subsystems while FY is off. Risk: on a
+    // memory-fragmented later start(), the RX-buffer alloc could fail
+    // (same class we tuned WIFI_INIT_CONFIG for) — caller sees the
+    // start() false return and can retry.
+    esp_wifi_stop();
+    esp_wifi_deinit();
+    driverInitialized = false;
     active = false;
     sink = nullptr;
-    // Driver stays initialized so re-start is fast; full release requires reboot.
 }
 
 void tick(uint32_t now)
