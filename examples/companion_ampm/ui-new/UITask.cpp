@@ -829,6 +829,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 #if defined(PIN_USER_BTN_ANA)
   analog_btn.begin();
 #endif
+#if defined(BACKLIGHT_BTN)
+  _backlight_btn.begin();
+#endif
 
   _node_prefs = node_prefs;
 
@@ -1075,14 +1078,25 @@ void UITask::loop() {
   }
 #endif
 #if defined(BACKLIGHT_BTN)
-  if (millis() > next_backlight_btn_check) {
-    bool touch_state = digitalRead(PIN_BUTTON2);
+  // Backlight button does double duty: while held it lights the eink
+  // frontlight (momentary), and triple-click toggles the buzzer-quiet
+  // preference (previously the main user button's triple-click). Only
+  // write to the backlight pin on state transitions so we don't spam
+  // I2C on every loop iteration.
+  {
+    int bl_ev = _backlight_btn.check();
+    if (bl_ev == BUTTON_EVENT_TRIPLE_CLICK) {
+      toggleBuzzer();
+    }
+    bool bl_pressed = _backlight_btn.isPressed();
+    if (bl_pressed != _backlight_on) {
+      _backlight_on = bl_pressed;
 #if defined(DISP_BACKLIGHT)
-    digitalWrite(DISP_BACKLIGHT, !touch_state);
+      digitalWrite(DISP_BACKLIGHT, bl_pressed);
 #elif defined(EXP_PIN_BACKLIGHT)
-    expander.digitalWrite(EXP_PIN_BACKLIGHT, !touch_state);
+      expander.digitalWrite(EXP_PIN_BACKLIGHT, bl_pressed);
 #endif
-    next_backlight_btn_check = millis() + 300;
+    }
   }
 #endif
 
@@ -1206,13 +1220,12 @@ char UITask::handleDoubleClick(char c) {
 char UITask::handleTripleClick(char c) {
   MESH_DEBUG_PRINTLN("UITask: triple click triggered");
   checkDisplayOn(c);
-  // Give the current home page first refusal (e.g. FLOCKYOU page consumes
-  // triple-click to clear history). Falls through to global buzzer toggle
-  // on any other page.
-  if (curr == home && homeScreen && homeScreen->onTripleClick()) {
-    // handled by home page
-  } else {
-    toggleBuzzer();
+  // Route to the current home page's per-page handler (currently only
+  // FLOCKYOU uses this — to clear detection history). The global
+  // buzzer-quiet toggle has moved to the backlight button's triple-
+  // click, so no fallback here.
+  if (curr == home && homeScreen) {
+    homeScreen->onTripleClick();
   }
   c = 0;
   return c;

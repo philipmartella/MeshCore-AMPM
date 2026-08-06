@@ -18,6 +18,9 @@
 #ifdef PIN_VIBRATION
   #include <helpers/ui/GenericVibration.h>
 #endif
+#if defined(BACKLIGHT_BTN)
+  #include <helpers/ui/MomentaryButton.h>
+#endif
 
 #include "../AbstractUITask.h"
 #include "../NodePrefs.h"
@@ -40,7 +43,14 @@ class UITask : public AbstractUITask {
   unsigned long _alert_expiry;
   int _msgcount;
   unsigned long ui_started_at, next_batt_chck;
-  int next_backlight_btn_check = 0;
+#if defined(BACKLIGHT_BTN)
+  // Wrap PIN_BUTTON2 in a MomentaryButton so we can detect gestures
+  // (specifically triple-click for the buzzer-quiet toggle) alongside
+  // the momentary hold-to-light backlight behaviour. Reverse=true =
+  // active-low (button reads LOW when pressed).
+  MomentaryButton _backlight_btn{BACKLIGHT_BTN, 1000, true};
+  bool _backlight_on = false;
+#endif
 #ifdef PIN_STATUS_LED
   int led_state = 0;
   int next_led_change = 0;
