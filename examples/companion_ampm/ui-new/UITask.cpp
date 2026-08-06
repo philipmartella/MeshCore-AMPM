@@ -816,8 +816,11 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   // Assert the LED power gate HIGH (OR-arranged with VBUS) so the LED
   // rail is always powered. Leave the red-LED pin itself as INPUT so
   // the M5's hardware charging circuit fully owns visible behaviour:
-  // blink while charging, solid when charged, off on battery. Writing
-  // HIGH to pin 3 was inhibiting the hardware blink pattern.
+  // blink while charging, solid when charged, dim on battery. We tried
+  // OUTPUT control but pin 3 acts as an additive current source only —
+  // can't turn the LED fully off without also killing pin 2 (which
+  // powers the blue LED via the same rail), so hardware control is the
+  // best signalling surface we have here.
   expander.pinMode(EXP_PIN_LED_ENABLE, OUTPUT);
   expander.digitalWrite(EXP_PIN_LED_ENABLE, HIGH);
   expander.pinMode(EXP_PIN_LED_RED, INPUT);
