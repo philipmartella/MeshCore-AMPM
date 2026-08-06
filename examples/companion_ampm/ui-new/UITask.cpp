@@ -1172,10 +1172,15 @@ void UITask::loop() {
   vibration.loop();
 #endif
 
-#ifdef AUTO_SHUTDOWN_MILLIVOLTS
+#ifdef BATT_MIN_MILLIVOLTS
+  // Graceful auto-shutdown when the pack reaches the "empty" voltage
+  // (BATT_MIN_MILLIVOLTS — same value the gauge maps to 0 %). No low-
+  // battery warning window: the icon showing empty IS the warning.
+  // Only fires when isExternalPowered() returns false so USB-powered
+  // use stays unaffected.
   if (millis() > next_batt_chck) {
     uint16_t milliVolts = getBattMilliVolts();
-    if (milliVolts > 0 && milliVolts < AUTO_SHUTDOWN_MILLIVOLTS) {
+    if (milliVolts > 0 && milliVolts < BATT_MIN_MILLIVOLTS) {
       if(!board.isExternalPowered()) {
         if (_display != NULL) {
           _display->startFrame();
