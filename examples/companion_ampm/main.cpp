@@ -56,6 +56,15 @@ static uint32_t _atoi(const char* sp) {
     #ifndef TCP_PORT
       #define TCP_PORT 5000
     #endif
+  #elif defined(DUAL_TRANSPORT)
+    // BT-toggle-driven router: BT on -> BLE; BT off -> USB.
+    // Requires BLE_PIN_CODE to also be defined for the BLE child.
+    #include <helpers/esp32/SerialBLEInterface.h>
+    #include <helpers/ArduinoSerialInterface.h>
+    #include "RoutedSerialInterface.h"
+    SerialBLEInterface       ble_iface;
+    ArduinoSerialInterface   usb_iface;
+    RoutedSerialInterface    serial_interface(&ble_iface, &usb_iface);
   #elif defined(BLE_PIN_CODE)
     #include <helpers/esp32/SerialBLEInterface.h>
     SerialBLEInterface serial_interface;
@@ -230,6 +239,11 @@ void setup() {
 
   WiFi.begin(WIFI_SSID, WIFI_PWD);
   serial_interface.begin(TCP_PORT);
+#elif defined(DUAL_TRANSPORT)
+  // Bring up both transports; the router's enable()/disable() (driven by
+  // the BT toggle in the UI) picks which one is actually listening.
+  ble_iface.begin(BLE_NAME_PREFIX, the_mesh.getNodePrefs()->node_name, the_mesh.getBLEPin());
+  usb_iface.begin(Serial);
 #elif defined(BLE_PIN_CODE)
   serial_interface.begin(BLE_NAME_PREFIX, the_mesh.getNodePrefs()->node_name, the_mesh.getBLEPin());
 #elif defined(SERIAL_RX)
