@@ -1,6 +1,11 @@
 #include <Arduino.h>   // needed for PlatformIO
 #include <Mesh.h>
 #include "MyMesh.h"
+#if defined(ESP32) && (ENV_INCLUDE_GPS == 1)
+  #include "GpsTracker.h"
+  #include <helpers/sensors/LocationProvider.h>
+  static GpsTracker gps_tracker;
+#endif
 #ifdef ESP32
 #include "FlockYouScanner.h"
 
@@ -269,6 +274,14 @@ void setup() {
   the_mesh.applyGpsPrefs();
 #endif
 
+#if defined(ESP32) && (ENV_INCLUDE_GPS == 1)
+  gps_tracker.begin();
+  {
+    const NodePrefs* p = the_mesh.getNodePrefs();
+    gps_tracker.setConfig(p->gps_log_enabled, p->gps_log_dist_m, p->gps_log_heartbeat_s);
+  }
+#endif
+
 #ifdef DISPLAY_CLASS
   ui_task.begin(disp, &sensors, the_mesh.getNodePrefs());  // still want to pass this in as dependency, as prefs might be moved
 #endif
@@ -286,6 +299,36 @@ void loop() {
 #ifdef ESP32
   // Cheap early-return when the scanner is idle.
   FlockYouScanner::tick(millis());
+#endif
+
+#if defined(ESP32) && (ENV_INCLUDE_GPS == 1)
+  // Poll GPS at ~1 Hz for the track logger. The tracker applies its own
+  // distance/heartbeat filter, so most ticks are no-ops. Config is pushed
+  // in each tick so user pref changes (via SET_CUSTOM_VAR) take effect
+  // without a reboot.
+  static uint32_t gps_next_pump_ms = 0;
+  uint32_t now_ms = millis();
+  if ((int32_t)(now_ms - gps_next_pump_ms) >= 0) {
+    gps_next_pump_ms = now_ms + 1000;
+    const NodePrefs* p = the_mesh.getNodePrefs();
+    gps_tracker.setConfig(p->gps_log_enabled, p->gps_log_dist_m, p->gps_log_heartbeat_s);
+    LocationProvider* loc = sensors.getLocationProvider();
+    if (p->gps_log_enabled && loc && loc->isValid()) {
+      long raw_lat  = loc->getLatitude();
+      long raw_lon  = loc->getLongitude();
+      long raw_crs  = loc->getCourse();       // 1/1000 deg, or LONG_MIN
+      long raw_spd  = loc->getSpeed();        // knots × 1000, or LONG_MIN
+      uint32_t ts   = rtc_clock.getCurrentTime();
+      double lat    = (double)raw_lat / 1e6;
+      double lon    = (double)raw_lon / 1e6;
+      uint16_t crs  = (raw_crs == LONG_MIN) ? 0
+                        : (uint16_t)((raw_crs / 1000) % 360);
+      uint32_t kph  = (raw_spd == LONG_MIN) ? 0
+                        : (uint32_t)((raw_spd * 1852L + 500000L) / 1000000L);
+      uint8_t kph8  = (kph > 255) ? 255 : (uint8_t)kph;
+      gps_tracker.onFix(ts, lat, lon, kph8, crs);
+    }
+  }
 #endif
 
   if (!the_mesh.hasPendingWork()) {

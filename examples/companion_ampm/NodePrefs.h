@@ -34,4 +34,11 @@ struct NodePrefs {  // persisted to file
   uint8_t autoadd_max_hops;  // 0 = no limit, 1 = direct (0 hops), N = up to N-1 hops (max 64)
   char default_scope_name[31];
   uint8_t default_scope_key[16];
+  // -- Fields below appended for on-disk backward compatibility. loadPrefsInt
+  // reads them at the tail; a shorter old file leaves whatever defaults were
+  // set by resetPrefs() intact (file.read on EOF returns 0 and doesn't touch
+  // the destination). Do not reorder — append only.
+  uint8_t  gps_log_enabled;        // 0=off, 1=on. Master toggle for GPS track logging.
+  uint16_t gps_log_dist_m;         // Min metres moved to trigger a fix write (10 default).
+  uint16_t gps_log_heartbeat_s;    // Max seconds between fixes when stationary (1800 default).
 };

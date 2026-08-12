@@ -103,6 +103,11 @@ void onFlockYouDetection(const FlockYouScanner::Detection &d)
 #define CMD_FLOCKYOU_ENABLE           0xF0
 #define CMD_FLOCKYOU_DISABLE          0xF1
 #define CMD_FLOCKYOU_CLEAR            0xF2
+// GPS track retrieval — reserved. Firmware exposes tracks in SPIFFS at /gps/;
+// handlers for these codes land in a follow-up alongside the meshcli/app work.
+#define CMD_GPS_TRACK_LIST            0xF3
+#define CMD_GPS_TRACK_DOWNLOAD_CHUNK  0xF4
+#define CMD_GPS_TRACK_CLEAR           0xF5
 
 // Stats sub-types for CMD_GET_STATS
 #define STATS_TYPE_CORE               0
@@ -919,6 +924,11 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _prefs.tx_power_dbm = LORA_TX_POWER;
   _prefs.gps_enabled = 0;       // GPS disabled by default
   _prefs.gps_interval = 0;      // No automatic GPS updates by default
+  // GPS track logging defaults — always-on when GPS has a fix,
+  // 10 m distance trigger + 30 min heartbeat. See GpsTracker.
+  _prefs.gps_log_enabled = 1;
+  _prefs.gps_log_dist_m = 10;
+  _prefs.gps_log_heartbeat_s = 1800;
   //_prefs.rx_delay_base = 10.0f;  enable once new algo fixed
 #if defined(USE_SX1262) || defined(USE_SX1268)
 #ifdef SX126X_RX_BOOSTED_GAIN
@@ -976,6 +986,9 @@ void MyMesh::begin(bool has_display) {
   _prefs.tx_power_dbm = constrain(_prefs.tx_power_dbm, -9, MAX_LORA_TX_POWER);
   _prefs.gps_enabled = constrain(_prefs.gps_enabled, 0, 1);  // Ensure boolean 0 or 1
   _prefs.gps_interval = constrain(_prefs.gps_interval, 0, 86400);  // Max 24 hours
+  _prefs.gps_log_enabled = constrain(_prefs.gps_log_enabled, 0, 1);
+  _prefs.gps_log_dist_m = constrain(_prefs.gps_log_dist_m, 1, 1000);
+  if (_prefs.gps_log_heartbeat_s < 30) _prefs.gps_log_heartbeat_s = 1800;  // 0 from EOF -> restore default
 
 #ifdef BLE_PIN_CODE // 123456 by default
   if (_prefs.ble_pin == 0) {
@@ -1825,16 +1838,29 @@ void MyMesh::handleCmdFrame(size_t len) {
   } else if (cmd_frame[0] == CMD_GET_CUSTOM_VARS) {
     out_frame[0] = RESP_CODE_CUSTOM_VARS;
     char *dp = (char *)&out_frame[1];
+    int emitted = 0;
     for (int i = 0; i < sensors.getNumSettings() && dp - (char *)&out_frame[1] < 140; i++) {
-      if (i > 0) {
-        *dp++ = ',';
-      }
+      if (emitted++ > 0) *dp++ = ',';
       strcpy(dp, sensors.getSettingName(i));
       dp = strchr(dp, 0);
       *dp++ = ':';
       strcpy(dp, sensors.getSettingValue(i));
       dp = strchr(dp, 0);
     }
+    #if ENV_INCLUDE_GPS == 1
+    // Expose GPS-log config so the app/meshcli can round-trip it through the
+    // standard GET/SET custom-var pair; state lives in _prefs, not in sensors.
+    if (dp - (char *)&out_frame[1] < 140) {
+      dp += sprintf(dp, "%sgps_log:%u", (emitted++ > 0 ? "," : ""),
+                    (unsigned)_prefs.gps_log_enabled);
+    }
+    if (dp - (char *)&out_frame[1] < 140) {
+      dp += sprintf(dp, ",gps_log_dist_m:%u", (unsigned)_prefs.gps_log_dist_m);
+    }
+    if (dp - (char *)&out_frame[1] < 140) {
+      dp += sprintf(dp, ",gps_log_heartbeat_s:%u", (unsigned)_prefs.gps_log_heartbeat_s);
+    }
+    #endif
     _serial->writeFrame(out_frame, dp - (char *)out_frame);
   } else if (cmd_frame[0] == CMD_SET_CUSTOM_VAR && len >= 4) {
     cmd_frame[len] = 0;
@@ -1842,19 +1868,41 @@ void MyMesh::handleCmdFrame(size_t len) {
     char *np = strchr(sp, ':'); // look for separator char
     if (np) {
       *np++ = 0; // modify 'cmd_frame', replace ':' with null
-      bool success = sensors.setSettingValue(sp, np);
-      if (success) {
+      bool handled = false;
+      #if ENV_INCLUDE_GPS == 1
+      // Handle GPS-log keys ourselves — sensors doesn't know about these.
+      if (strcmp(sp, "gps_log") == 0) {
+        _prefs.gps_log_enabled = (np[0] == '1') ? 1 : 0;
+        savePrefs();
+        handled = true;
+      } else if (strcmp(sp, "gps_log_dist_m") == 0) {
+        _prefs.gps_log_dist_m = constrain((int)atoi(np), 1, 1000);
+        savePrefs();
+        handled = true;
+      } else if (strcmp(sp, "gps_log_heartbeat_s") == 0) {
+        int v = atoi(np);
+        _prefs.gps_log_heartbeat_s = (v < 30) ? 30 : (v > 65535 ? 65535 : v);
+        savePrefs();
+        handled = true;
+      }
+      #endif
+      if (!handled) {
+        handled = sensors.setSettingValue(sp, np);
         #if ENV_INCLUDE_GPS == 1
-        // Update node preferences for GPS settings
-        if (strcmp(sp, "gps") == 0) {
-          _prefs.gps_enabled = (np[0] == '1') ? 1 : 0;
-          savePrefs();
-        } else if (strcmp(sp, "gps_interval") == 0) {
-          uint32_t interval_seconds = atoi(np);
-          _prefs.gps_interval = constrain(interval_seconds, 0, 86400);
-          savePrefs();
+        // Mirror sensor-owned GPS state into our persisted prefs.
+        if (handled) {
+          if (strcmp(sp, "gps") == 0) {
+            _prefs.gps_enabled = (np[0] == '1') ? 1 : 0;
+            savePrefs();
+          } else if (strcmp(sp, "gps_interval") == 0) {
+            uint32_t interval_seconds = atoi(np);
+            _prefs.gps_interval = constrain(interval_seconds, 0, 86400);
+            savePrefs();
+          }
         }
         #endif
+      }
+      if (handled) {
         writeOKFrame();
       } else {
         writeErrFrame(ERR_CODE_ILLEGAL_ARG);
