@@ -43,6 +43,45 @@ size_t GpsTracker::usedBytes() const {
   return total;
 }
 
+uint16_t GpsTracker::copyIndex(uint16_t start_idx, uint16_t max_count,
+                               ChunkIndex* out) const {
+  if (!out || start_idx >= _chunk_count) return 0;
+  uint16_t avail = _chunk_count - start_idx;
+  uint16_t n = (max_count < avail) ? max_count : avail;
+  memcpy(out, &_index[start_idx], n * sizeof(ChunkIndex));
+  return n;
+}
+
+uint32_t GpsTracker::readChunkBytes(uint32_t chunk_id, uint32_t offset,
+                                    uint8_t* out, uint32_t max_bytes) const {
+  if (!out || max_bytes == 0) return 0;
+  char path[GPS_PATH_MAX];
+  chunkPath(path, sizeof(path), chunk_id);
+  File f = SPIFFS.open(path, "r");
+  if (!f) return 0;
+  size_t sz = f.size();
+  if (offset >= sz) { f.close(); return 0; }
+  size_t remaining = sz - offset;
+  uint32_t to_read = (max_bytes < remaining) ? max_bytes : (uint32_t)remaining;
+  f.seek(offset, SeekSet);
+  int got = f.read(out, to_read);
+  f.close();
+  return (got > 0) ? (uint32_t)got : 0;
+}
+
+void GpsTracker::clearAll() {
+  char path[GPS_PATH_MAX];
+  for (uint16_t i = 0; i < _chunk_count; i++) {
+    chunkPath(path, sizeof(path), _index[i].chunk_id);
+    SPIFFS.remove(path);
+  }
+  SPIFFS.remove(GPS_INDEX_PATH);
+  _chunk_count   = 0;
+  _next_chunk_id = 1;
+  _total_fixes   = 0;
+  _last_fix_set  = false;
+}
+
 void GpsTracker::loadIndex() {
   _chunk_count = 0;
   _next_chunk_id = 1;

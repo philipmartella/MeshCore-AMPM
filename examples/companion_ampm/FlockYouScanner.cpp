@@ -617,6 +617,10 @@ static void drainAlerts(uint32_t now)
     }
 }
 
+// Shadow of the last applied coex bias so getCoexBias() has something to
+// return without touching the ESP-IDF coex API (which has no public getter).
+static CoexBias currentBias = CoexBias::PreferBT;
+
 static esp_coex_prefer_t coexBiasToPref(CoexBias b)
 {
     return b == CoexBias::PreferBT ? ESP_COEX_PREFER_BT : ESP_COEX_PREFER_WIFI;
@@ -686,6 +690,7 @@ bool start(DetectionSink cb, CoexBias initial_bias)
     }
 
     esp_coex_preference_set(coexBiasToPref(initial_bias));
+    currentBias = initial_bias;
     active = true;
     return true;
 }
@@ -694,6 +699,22 @@ void setCoexBias(CoexBias bias)
 {
     if (!active) return;   // scanner idle → coex is BALANCE (set by stop())
     esp_coex_preference_set(coexBiasToPref(bias));
+    currentBias = bias;
+}
+
+CoexBias getCoexBias() { return currentBias; }
+
+size_t copyDetections(size_t start_idx, size_t max_count, DetectionRecord* out) {
+    // DetectionRecord is byte-for-byte identical to the internal FYDetection —
+    // static_assert below flags any drift. Copy is a plain memcpy per record.
+    static_assert(sizeof(DetectionRecord) == sizeof(FYDetection),
+                  "DetectionRecord must mirror FYDetection on-disk layout");
+    if (!out) return 0;
+    if (start_idx >= (size_t)detTableCount) return 0;
+    size_t avail = (size_t)detTableCount - start_idx;
+    size_t n = (max_count < avail) ? max_count : avail;
+    memcpy(out, &detTable[start_idx], n * sizeof(FYDetection));
+    return n;
 }
 
 void stop()

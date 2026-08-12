@@ -73,4 +73,25 @@ bool loadPersisted();
 void saveIfDirty(uint32_t now_ms);
 void clearHistory();  // wipes detTable + persisted file
 
+// Public export view of a detection — matches the on-disk FYDetection layout
+// exactly so meshcli can round-trip these bytes without re-parsing. Keep this
+// struct in lockstep with the internal one; version-bump SESSION_FILE_VERSION
+// if the layout ever changes.
+struct __attribute__((packed)) DetectionRecord {
+    uint8_t  mac[6];       // raw MAC bytes
+    int8_t   rssi;
+    uint8_t  channel;
+    uint32_t lastSeen;     // scanner millis stamp (0 = loaded from disk, unseen this session)
+    uint16_t count;
+    uint8_t  hasGps;       // 0/1
+    int32_t  lat_e6;
+    int32_t  lon_e6;
+};
+
+// Snapshot up to max_count records starting at start_idx; returns count copied.
+// Safe to call from loop context; detTable is only mutated in loop context.
+size_t copyDetections(size_t start_idx, size_t max_count, DetectionRecord* out);
+
+CoexBias getCoexBias();
+
 } // namespace FlockYouScanner

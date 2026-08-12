@@ -4,7 +4,8 @@
 #if defined(ESP32) && (ENV_INCLUDE_GPS == 1)
   #include "GpsTracker.h"
   #include <helpers/sensors/LocationProvider.h>
-  static GpsTracker gps_tracker;
+  // Non-static so MyMesh.cpp can extern it for the CMD_GPS_TRACK_* handlers.
+  GpsTracker gps_tracker;
 #endif
 #ifdef ESP32
 #include "FlockYouScanner.h"

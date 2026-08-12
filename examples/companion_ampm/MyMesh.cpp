@@ -4,6 +4,9 @@
 #include <Mesh.h>
 #ifdef ESP32
 #include "FlockYouScanner.h"
+#if ENV_INCLUDE_GPS == 1
+  #include "GpsTracker.h"
+#endif
 
 #ifdef DISPLAY_CLASS
 #include "ui-new/UITask.h"
@@ -103,11 +106,19 @@ void onFlockYouDetection(const FlockYouScanner::Detection &d)
 #define CMD_FLOCKYOU_ENABLE           0xF0
 #define CMD_FLOCKYOU_DISABLE          0xF1
 #define CMD_FLOCKYOU_CLEAR            0xF2
-// GPS track retrieval — reserved. Firmware exposes tracks in SPIFFS at /gps/;
-// handlers for these codes land in a follow-up alongside the meshcli/app work.
 #define CMD_GPS_TRACK_LIST            0xF3
 #define CMD_GPS_TRACK_DOWNLOAD_CHUNK  0xF4
 #define CMD_GPS_TRACK_CLEAR           0xF5
+#define CMD_FLOCKYOU_STATUS           0xF6
+#define CMD_FLOCKYOU_LIST_CHUNK       0xF7
+
+// Response codes mirror the CMD byte to make request/response pairs easy to
+// eyeball on a wire trace; kept in the 0xF0+ range so we never collide with
+// upstream additions in the 0x00-0x1F standard range.
+#define RESP_CODE_FLOCKYOU_STATUS     0xF6
+#define RESP_CODE_FLOCKYOU_LIST_CHUNK 0xF7
+#define RESP_CODE_GPS_TRACK_LIST      0xF3
+#define RESP_CODE_GPS_TRACK_CHUNK     0xF4
 
 // Stats sub-types for CMD_GET_STATS
 #define STATS_TYPE_CORE               0
@@ -2094,7 +2105,93 @@ void MyMesh::handleCmdFrame(size_t len) {
   } else if (cmd_frame[0] == CMD_FLOCKYOU_CLEAR) {
     FlockYouScanner::clearHistory();
     writeOKFrame();
-#endif
+  } else if (cmd_frame[0] == CMD_FLOCKYOU_STATUS) {
+    // Fixed-size 7 B status snapshot for meshcli / app polling.
+    out_frame[0] = RESP_CODE_FLOCKYOU_STATUS;
+    out_frame[1] = FlockYouScanner::isRunning() ? 1 : 0;
+    uint16_t dcount = (uint16_t)FlockYouScanner::detectionCount();
+    memcpy(&out_frame[2], &dcount, 2);
+    out_frame[4] = FlockYouScanner::isRunning()
+                   ? FlockYouScanner::currentChannel() : 0;
+    out_frame[5] = (uint8_t)FlockYouScanner::getCoexBias();
+    out_frame[6] = (uint8_t)FlockYouScanner::dedupeActiveCount(millis());
+    _serial->writeFrame(out_frame, 7);
+  } else if (cmd_frame[0] == CMD_FLOCKYOU_LIST_CHUNK && len >= 2) {
+    // Page detection records back — each is sizeof(DetectionRecord)=23 B.
+    // Fit as many as possible in one frame after the 3 B header.
+    constexpr size_t REC = sizeof(FlockYouScanner::DetectionRecord);
+    size_t hdr = 3;
+    size_t cap = (MAX_FRAME_SIZE - hdr) / REC;   // 7 records per frame
+    uint8_t start_idx = cmd_frame[1];
+    FlockYouScanner::DetectionRecord recs[16];   // upper bound; only cap used
+    size_t total = FlockYouScanner::detectionCount();
+    size_t returned = 0;
+    if (start_idx < total) {
+      returned = FlockYouScanner::copyDetections(start_idx, cap, recs);
+    }
+    out_frame[0] = RESP_CODE_FLOCKYOU_LIST_CHUNK;
+    out_frame[1] = (uint8_t)returned;
+    out_frame[2] = (start_idx + returned < total) ? 1 : 0;   // has_more
+    if (returned) memcpy(&out_frame[hdr], recs, returned * REC);
+    _serial->writeFrame(out_frame, hdr + returned * REC);
+#endif   // ESP32 (FlockYou block)
+#if defined(ESP32) && (ENV_INCLUDE_GPS == 1)
+  } else if (cmd_frame[0] == CMD_GPS_TRACK_LIST) {
+    extern GpsTracker gps_tracker;
+    // Optional u16 start_idx after the CMD byte; default 0.
+    uint16_t start_idx = 0;
+    if (len >= 3) memcpy(&start_idx, &cmd_frame[1], 2);
+    constexpr size_t IDX_SIZE = sizeof(GpsTracker::ChunkIndex);   // 16
+    constexpr size_t HDR = 19;                                     // see layout below
+    constexpr size_t CAP = (MAX_FRAME_SIZE - HDR) / IDX_SIZE;      // 9 entries
+    GpsTracker::ChunkIndex tmp[16];
+    uint16_t returned = gps_tracker.copyIndex(start_idx, CAP, tmp);
+    uint16_t total = gps_tracker.chunkCount();
+    uint32_t total_fixes = gps_tracker.totalFixes();
+    uint32_t used_bytes  = (uint32_t)gps_tracker.usedBytes();
+    // Header layout: [0]resp [1..2]total_chunks [3..6]total_fixes
+    //   [7..10]used_bytes [11]enabled [12..13]dist_m [14..15]hb_s
+    //   [16..17]returned [18]has_more   -> then chunk records
+    uint8_t enabled = _prefs.gps_log_enabled;
+    uint16_t dist   = _prefs.gps_log_dist_m;
+    uint16_t hb     = _prefs.gps_log_heartbeat_s;
+    uint8_t has_more = (start_idx + returned < total) ? 1 : 0;
+    out_frame[0] = RESP_CODE_GPS_TRACK_LIST;
+    memcpy(&out_frame[1],  &total,        2);
+    memcpy(&out_frame[3],  &total_fixes,  4);
+    memcpy(&out_frame[7],  &used_bytes,   4);
+    out_frame[11] = enabled;
+    memcpy(&out_frame[12], &dist,         2);
+    memcpy(&out_frame[14], &hb,           2);
+    memcpy(&out_frame[16], &returned,     2);
+    out_frame[18] = has_more;
+    if (returned) memcpy(&out_frame[HDR], tmp, returned * IDX_SIZE);
+    _serial->writeFrame(out_frame, HDR + returned * IDX_SIZE);
+  } else if (cmd_frame[0] == CMD_GPS_TRACK_DOWNLOAD_CHUNK && len >= 9) {
+    extern GpsTracker gps_tracker;
+    uint32_t chunk_id, offset;
+    memcpy(&chunk_id, &cmd_frame[1], 4);
+    memcpy(&offset,   &cmd_frame[5], 4);
+    constexpr size_t HDR = 4;                       // [0]resp [1..2]bytes [3]has_more
+    constexpr size_t CAP = MAX_FRAME_SIZE - HDR;    // 172 bytes payload
+    uint32_t got = gps_tracker.readChunkBytes(chunk_id, offset, &out_frame[HDR], CAP);
+    // has_more=1 if we filled the buffer AND a subsequent read at offset+got is nonzero.
+    // Cheap proxy: peek one byte at offset+got.
+    uint8_t has_more = 0;
+    if (got == CAP) {
+      uint8_t probe;
+      if (gps_tracker.readChunkBytes(chunk_id, offset + got, &probe, 1) > 0) has_more = 1;
+    }
+    uint16_t got16 = (uint16_t)got;
+    out_frame[0] = RESP_CODE_GPS_TRACK_CHUNK;
+    memcpy(&out_frame[1], &got16, 2);
+    out_frame[3] = has_more;
+    _serial->writeFrame(out_frame, HDR + got);
+  } else if (cmd_frame[0] == CMD_GPS_TRACK_CLEAR) {
+    extern GpsTracker gps_tracker;
+    gps_tracker.clearAll();
+    writeOKFrame();
+#endif   // ESP32 && ENV_INCLUDE_GPS
   } else {
     writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
     MESH_DEBUG_PRINTLN("ERROR: unknown command: %02X", cmd_frame[0]);

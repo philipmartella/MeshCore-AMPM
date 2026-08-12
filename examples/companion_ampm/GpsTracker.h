@@ -53,6 +53,18 @@ public:
   uint16_t chunkCount() const { return _chunk_count; }
   size_t   usedBytes() const;
 
+  // Snapshot up to max_count index entries starting at start_idx; returns count copied.
+  uint16_t copyIndex(uint16_t start_idx, uint16_t max_count, ChunkIndex* out) const;
+
+  // Read up to max_bytes from the chunk with matching id, starting at byte offset.
+  // Returns bytes read (0 on missing chunk or read past end). Safe against
+  // concurrent writer since the current chunk is opened in append mode elsewhere.
+  uint32_t readChunkBytes(uint32_t chunk_id, uint32_t offset,
+                          uint8_t* out, uint32_t max_bytes) const;
+
+  // Wipe all chunks + index and reset in-memory state. Preserves configuration.
+  void clearAll();
+
 private:
   static constexpr uint32_t CHUNK_BYTES        = 32 * 1024;
   static constexpr uint32_t FIXES_PER_CHUNK    = CHUNK_BYTES / sizeof(Fix); // 2048
