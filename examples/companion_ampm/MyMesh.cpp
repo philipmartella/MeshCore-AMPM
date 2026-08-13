@@ -2141,20 +2141,20 @@ void MyMesh::handleCmdFrame(size_t len) {
     // Page detection records back — each is sizeof(DetectionRecord)=23 B.
     // Fit as many as possible in one frame after the 3 B header.
     constexpr size_t REC = sizeof(FlockYouScanner::DetectionRecord);
-    size_t hdr = 3;
-    size_t cap = (MAX_FRAME_SIZE - hdr) / REC;   // 7 records per frame
+    constexpr size_t HDR = 3;
+    constexpr size_t CAP = (MAX_FRAME_SIZE - HDR) / REC;   // 7 records per frame
     uint8_t start_idx = cmd_frame[1];
-    FlockYouScanner::DetectionRecord recs[16];   // upper bound; only cap used
+    FlockYouScanner::DetectionRecord recs[CAP];
     size_t total = FlockYouScanner::detectionCount();
     size_t returned = 0;
     if (start_idx < total) {
-      returned = FlockYouScanner::copyDetections(start_idx, cap, recs);
+      returned = FlockYouScanner::copyDetections(start_idx, CAP, recs);
     }
     out_frame[0] = RESP_CODE_FLOCKYOU_LIST_CHUNK;
     out_frame[1] = (uint8_t)returned;
     out_frame[2] = (start_idx + returned < total) ? 1 : 0;   // has_more
-    if (returned) memcpy(&out_frame[hdr], recs, returned * REC);
-    _serial->writeFrame(out_frame, hdr + returned * REC);
+    if (returned) memcpy(&out_frame[HDR], recs, returned * REC);
+    _serial->writeFrame(out_frame, HDR + returned * REC);
 #endif   // ESP32 (FlockYou block)
 #if defined(ESP32) && (ENV_INCLUDE_GPS == 1)
   } else if (cmd_frame[0] == CMD_GPS_TRACK_LIST) {
@@ -2165,7 +2165,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     constexpr size_t IDX_SIZE = sizeof(GpsTracker::ChunkIndex);   // 16
     constexpr size_t HDR = 22;                                     // see layout below
     constexpr size_t CAP = (MAX_FRAME_SIZE - HDR) / IDX_SIZE;      // 9 entries
-    GpsTracker::ChunkIndex tmp[16];
+    GpsTracker::ChunkIndex tmp[CAP];
     uint16_t returned = gps_tracker.copyIndex(start_idx, CAP, tmp);
     uint16_t total = gps_tracker.chunkCount();
     uint32_t total_fixes = gps_tracker.totalFixes();
@@ -2177,10 +2177,10 @@ void MyMesh::handleCmdFrame(size_t len) {
     // flags: bit0 = enabled, bit1 = state (0=STATIONARY, 1=MOVING)
     uint8_t flags = (_prefs.gps_log_enabled ? 0x01 : 0)
                   | ((gps_tracker.state() == GpsTracker::State::MOVING) ? 0x02 : 0);
-    uint16_t dist    = _prefs.gps_log_dist_m;
-    uint16_t stat_hb = _prefs.gps_log_stat_hb_s;
-    uint16_t move_hb = _prefs.gps_log_move_hb_s;
-    uint8_t  move_sp = _prefs.gps_log_move_speed_kph;
+    uint16_t dist       = _prefs.gps_log_dist_m;
+    uint16_t stat_hb    = _prefs.gps_log_stat_hb_s;
+    uint16_t move_hb    = _prefs.gps_log_move_hb_s;
+    uint8_t  move_speed = _prefs.gps_log_move_speed_kph;
     uint8_t has_more = (start_idx + returned < total) ? 1 : 0;
     out_frame[0] = RESP_CODE_GPS_TRACK_LIST;
     memcpy(&out_frame[1],  &total,        2);
@@ -2190,7 +2190,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     memcpy(&out_frame[12], &dist,         2);
     memcpy(&out_frame[14], &stat_hb,      2);
     memcpy(&out_frame[16], &move_hb,      2);
-    out_frame[18] = move_sp;
+    out_frame[18] = move_speed;
     memcpy(&out_frame[19], &returned,     2);
     out_frame[21] = has_more;
     if (returned) memcpy(&out_frame[HDR], tmp, returned * IDX_SIZE);

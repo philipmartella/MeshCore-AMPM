@@ -1,6 +1,7 @@
 #include "GpsTracker.h"
 
 #include <Arduino.h>
+#include <MeshCore.h>
 #include <SPIFFS.h>
 #include <climits>
 #include <math.h>
@@ -22,6 +23,8 @@ static void chunkPath(char* out, size_t out_len, uint32_t id) {
 void GpsTracker::begin() {
   // SPIFFS is already begin()-ed in main.cpp setup(); just load our index.
   loadIndex();
+  MESH_DEBUG_PRINTLN("GpsTracker: loaded %u chunks, %u fixes",
+                     (unsigned)_chunk_count, (unsigned)_total_fixes);
 }
 
 void GpsTracker::setConfig(uint8_t enabled,
@@ -37,15 +40,11 @@ void GpsTracker::setConfig(uint8_t enabled,
 }
 
 size_t GpsTracker::usedBytes() const {
+  // Sum from the in-memory index — every chunk is fix_count records of
+  // known size, so no SPIFFS I/O is needed. Cheap even with many chunks.
   size_t total = 0;
-  char path[GPS_PATH_MAX];
   for (uint16_t i = 0; i < _chunk_count; i++) {
-    chunkPath(path, sizeof(path), _index[i].chunk_id);
-    File f = SPIFFS.open(path, "r");
-    if (f) {
-      total += f.size();
-      f.close();
-    }
+    total += (size_t)_index[i].fix_count * sizeof(Fix);
   }
   return total;
 }
@@ -71,7 +70,10 @@ void GpsTracker::loadIndex() {
 
 void GpsTracker::saveIndex() {
   File f = SPIFFS.open(GPS_INDEX_PATH, "w");
-  if (!f) return;
+  if (!f) {
+    MESH_DEBUG_PRINTLN("GpsTracker::saveIndex open FAIL");
+    return;
+  }
   if (_chunk_count > 0) {
     f.write((const uint8_t*)_index, sizeof(ChunkIndex) * _chunk_count);
   }
@@ -81,7 +83,10 @@ void GpsTracker::saveIndex() {
 void GpsTracker::openNewChunk(uint32_t ts_epoch) {
   if (_chunk_count >= MAX_CHUNKS) {
     evictOldestIfNeeded();
-    if (_chunk_count >= MAX_CHUNKS) return; // still full — nothing to do
+    if (_chunk_count >= MAX_CHUNKS) {
+      MESH_DEBUG_PRINTLN("GpsTracker: chunk table full after eviction — dropping fix");
+      return;
+    }
   }
   ChunkIndex& e = _index[_chunk_count++];
   e.chunk_id  = _next_chunk_id++;
@@ -90,6 +95,7 @@ void GpsTracker::openNewChunk(uint32_t ts_epoch) {
   e.fix_count = 0;
   e.reserved  = 0;
   saveIndex();
+  MESH_DEBUG_PRINTLN("GpsTracker: opened chunk %u", (unsigned)e.chunk_id);
 }
 
 void GpsTracker::writeFix(const Fix& f) {
@@ -97,6 +103,10 @@ void GpsTracker::writeFix(const Fix& f) {
                   (_index[_chunk_count - 1].fix_count >= FIXES_PER_CHUNK);
   if (need_new) {
     if (_chunk_count > 0) sealCurrentChunk();
+    // Check ring-eviction only at chunk boundaries — a single fix can't
+    // meaningfully change SPIFFS usage, but a new 32 KB chunk can. This
+    // avoids the SPIFFS.totalBytes/usedBytes scan on every fix write.
+    evictOldestIfNeeded();
     openNewChunk(f.ts_epoch);
     if (_chunk_count == 0) return;
   }
@@ -105,18 +115,23 @@ void GpsTracker::writeFix(const Fix& f) {
   char path[GPS_PATH_MAX];
   chunkPath(path, sizeof(path), cur.chunk_id);
   File file = SPIFFS.open(path, "a");
-  if (!file) return;
+  if (!file) {
+    MESH_DEBUG_PRINTLN("GpsTracker: append open %s FAIL", path);
+    return;
+  }
   size_t written = file.write((const uint8_t*)&f, sizeof(f));
   file.close();
-  if (written != sizeof(f)) return;
+  if (written != sizeof(f)) {
+    MESH_DEBUG_PRINTLN("GpsTracker: torn write on %s (%u/%u)",
+                       path, (unsigned)written, (unsigned)sizeof(f));
+    return;
+  }
 
   cur.fix_count++;
   cur.end_ts = f.ts_epoch;
   _total_fixes++;
 
   if ((cur.fix_count % 64) == 0) saveIndex();
-
-  evictOldestIfNeeded();
 }
 
 void GpsTracker::sealCurrentChunk() {
@@ -131,13 +146,16 @@ void GpsTracker::evictOldestIfNeeded() {
   while (free_pct < RING_MIN_FREE_PCT && _chunk_count > 1) {
     char path[GPS_PATH_MAX];
     chunkPath(path, sizeof(path), _index[0].chunk_id);
+    uint16_t evicted_fixes = _index[0].fix_count;
     SPIFFS.remove(path);
-    _total_fixes -= _index[0].fix_count;
+    _total_fixes -= evicted_fixes;
     for (uint16_t i = 1; i < _chunk_count; i++) _index[i - 1] = _index[i];
     _chunk_count--;
     saveIndex();
     used = SPIFFS.usedBytes();
     free_pct = (uint8_t)(((total - used) * 100) / total);
+    MESH_DEBUG_PRINTLN("GpsTracker: evicted %s (%u fixes) — SPIFFS free %u%%",
+                       path, (unsigned)evicted_fixes, (unsigned)free_pct);
   }
 }
 
@@ -210,6 +228,8 @@ void GpsTracker::tick(uint32_t now_ms, uint32_t ts_epoch, LocationProvider* loc)
       _slow_since_ms = 0;
       // Next tick fires at MOVING cadence.
       _next_sample_ms = now_ms + (uint32_t)_move_hb_s * 1000UL;
+      MESH_DEBUG_PRINTLN("GpsTracker: STATIONARY -> MOVING (speed=%u kph)",
+                         (unsigned)kph);
     }
   } else {  // MOVING
     if (kph < _move_speed_kph) {
@@ -218,6 +238,8 @@ void GpsTracker::tick(uint32_t now_ms, uint32_t ts_epoch, LocationProvider* loc)
         _state = State::STATIONARY;
         _slow_since_ms = 0;
         _next_sample_ms = now_ms + (uint32_t)_stat_hb_s * 1000UL;
+        MESH_DEBUG_PRINTLN("GpsTracker: MOVING -> STATIONARY (slow >=%us)",
+                           (unsigned)_stat_hb_s);
       }
     } else {
       _slow_since_ms = 0;
@@ -253,6 +275,8 @@ uint32_t GpsTracker::readChunkBytes(uint32_t chunk_id, uint32_t offset,
 
 void GpsTracker::clearAll() {
   char path[GPS_PATH_MAX];
+  uint16_t wiped_chunks = _chunk_count;
+  uint32_t wiped_fixes  = _total_fixes;
   for (uint16_t i = 0; i < _chunk_count; i++) {
     chunkPath(path, sizeof(path), _index[i].chunk_id);
     SPIFFS.remove(path);
@@ -262,4 +286,6 @@ void GpsTracker::clearAll() {
   _next_chunk_id   = 1;
   _total_fixes     = 0;
   _last_logged_set = false;
+  MESH_DEBUG_PRINTLN("GpsTracker: cleared %u chunks (%u fixes)",
+                     (unsigned)wiped_chunks, (unsigned)wiped_fixes);
 }

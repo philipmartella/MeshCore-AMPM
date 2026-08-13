@@ -1,7 +1,7 @@
 #pragma once
 
-#include <stdint.h>
-#include <stddef.h>
+#include <cstdint>
+#include <cstddef>
 
 class LocationProvider;
 
@@ -83,7 +83,10 @@ private:
   static constexpr uint32_t CHUNK_BYTES        = 32 * 1024;
   static constexpr uint32_t FIXES_PER_CHUNK    = CHUNK_BYTES / sizeof(Fix); // 2048
   static constexpr uint8_t  RING_MIN_FREE_PCT  = 15;   // trim when free% < this
-  static constexpr uint16_t MAX_CHUNKS         = 256;  // hard cap on in-memory index
+  // Hard cap on in-memory index. min_spiffs.csv (~380 KB SPIFFS) tops out
+  // around 11 chunks; no_ota.csv (~2 MB) around 60. 32 is comfortably above
+  // either realistic ceiling and saves ~3.5 KB vs the initial 256.
+  static constexpr uint16_t MAX_CHUNKS         = 32;
   // Refuse fixes whose RTC epoch predates this — RTC clearly not yet synced.
   // 2025-01-01T00:00:00Z. Any real MeshCore GPS deployment will be after.
   static constexpr uint32_t RTC_MIN_EPOCH      = 1735689600UL;
