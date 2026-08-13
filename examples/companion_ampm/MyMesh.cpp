@@ -935,11 +935,13 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _prefs.tx_power_dbm = LORA_TX_POWER;
   _prefs.gps_enabled = 0;       // GPS disabled by default
   _prefs.gps_interval = 0;      // No automatic GPS updates by default
-  // GPS track logging defaults — always-on when GPS has a fix,
-  // 10 m distance trigger + 30 min heartbeat. See GpsTracker.
-  _prefs.gps_log_enabled = 1;
-  _prefs.gps_log_dist_m = 10;
-  _prefs.gps_log_heartbeat_s = 1800;
+  // GPS track logging defaults — two-state cadence gated by reported speed.
+  // See GpsTracker for the state machine.
+  _prefs.gps_log_enabled        = 1;
+  _prefs.gps_log_dist_m         = 25;
+  _prefs.gps_log_stat_hb_s      = 300;   // 5 min while parked
+  _prefs.gps_log_move_hb_s      = 15;    // 15 s while moving
+  _prefs.gps_log_move_speed_kph = 5;     // >= 5 kph flips to MOVING
   //_prefs.rx_delay_base = 10.0f;  enable once new algo fixed
 #if defined(USE_SX1262) || defined(USE_SX1268)
 #ifdef SX126X_RX_BOOSTED_GAIN
@@ -998,8 +1000,14 @@ void MyMesh::begin(bool has_display) {
   _prefs.gps_enabled = constrain(_prefs.gps_enabled, 0, 1);  // Ensure boolean 0 or 1
   _prefs.gps_interval = constrain(_prefs.gps_interval, 0, 86400);  // Max 24 hours
   _prefs.gps_log_enabled = constrain(_prefs.gps_log_enabled, 0, 1);
-  _prefs.gps_log_dist_m = constrain(_prefs.gps_log_dist_m, 1, 1000);
-  if (_prefs.gps_log_heartbeat_s < 30) _prefs.gps_log_heartbeat_s = 1800;  // 0 from EOF -> restore default
+  _prefs.gps_log_dist_m  = constrain(_prefs.gps_log_dist_m,  1, 100);
+  // 0 from EOF (missing in older prefs files) -> restore defaults
+  if (_prefs.gps_log_stat_hb_s      == 0) _prefs.gps_log_stat_hb_s      = 300;
+  if (_prefs.gps_log_move_hb_s      == 0) _prefs.gps_log_move_hb_s      = 15;
+  if (_prefs.gps_log_move_speed_kph == 0) _prefs.gps_log_move_speed_kph = 5;
+  _prefs.gps_log_stat_hb_s      = constrain(_prefs.gps_log_stat_hb_s,      1, 1800);
+  _prefs.gps_log_move_hb_s      = constrain(_prefs.gps_log_move_hb_s,      1, 1800);
+  _prefs.gps_log_move_speed_kph = constrain(_prefs.gps_log_move_speed_kph, 1, 100);
 
 #ifdef BLE_PIN_CODE // 123456 by default
   if (_prefs.ble_pin == 0) {
@@ -1869,7 +1877,13 @@ void MyMesh::handleCmdFrame(size_t len) {
       dp += sprintf(dp, ",gps_log_dist_m:%u", (unsigned)_prefs.gps_log_dist_m);
     }
     if (dp - (char *)&out_frame[1] < 140) {
-      dp += sprintf(dp, ",gps_log_heartbeat_s:%u", (unsigned)_prefs.gps_log_heartbeat_s);
+      dp += sprintf(dp, ",gps_log_stat_hb_s:%u", (unsigned)_prefs.gps_log_stat_hb_s);
+    }
+    if (dp - (char *)&out_frame[1] < 140) {
+      dp += sprintf(dp, ",gps_log_move_hb_s:%u", (unsigned)_prefs.gps_log_move_hb_s);
+    }
+    if (dp - (char *)&out_frame[1] < 140) {
+      dp += sprintf(dp, ",gps_log_move_speed_kph:%u", (unsigned)_prefs.gps_log_move_speed_kph);
     }
     #endif
     _serial->writeFrame(out_frame, dp - (char *)out_frame);
@@ -1887,12 +1901,19 @@ void MyMesh::handleCmdFrame(size_t len) {
         savePrefs();
         handled = true;
       } else if (strcmp(sp, "gps_log_dist_m") == 0) {
-        _prefs.gps_log_dist_m = constrain((int)atoi(np), 1, 1000);
+        _prefs.gps_log_dist_m = constrain((int)atoi(np), 1, 100);
         savePrefs();
         handled = true;
-      } else if (strcmp(sp, "gps_log_heartbeat_s") == 0) {
-        int v = atoi(np);
-        _prefs.gps_log_heartbeat_s = (v < 30) ? 30 : (v > 65535 ? 65535 : v);
+      } else if (strcmp(sp, "gps_log_stat_hb_s") == 0) {
+        _prefs.gps_log_stat_hb_s = constrain((int)atoi(np), 1, 1800);
+        savePrefs();
+        handled = true;
+      } else if (strcmp(sp, "gps_log_move_hb_s") == 0) {
+        _prefs.gps_log_move_hb_s = constrain((int)atoi(np), 1, 1800);
+        savePrefs();
+        handled = true;
+      } else if (strcmp(sp, "gps_log_move_speed_kph") == 0) {
+        _prefs.gps_log_move_speed_kph = constrain((int)atoi(np), 1, 100);
         savePrefs();
         handled = true;
       }
@@ -2142,7 +2163,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     uint16_t start_idx = 0;
     if (len >= 3) memcpy(&start_idx, &cmd_frame[1], 2);
     constexpr size_t IDX_SIZE = sizeof(GpsTracker::ChunkIndex);   // 16
-    constexpr size_t HDR = 19;                                     // see layout below
+    constexpr size_t HDR = 22;                                     // see layout below
     constexpr size_t CAP = (MAX_FRAME_SIZE - HDR) / IDX_SIZE;      // 9 entries
     GpsTracker::ChunkIndex tmp[16];
     uint16_t returned = gps_tracker.copyIndex(start_idx, CAP, tmp);
@@ -2150,21 +2171,28 @@ void MyMesh::handleCmdFrame(size_t len) {
     uint32_t total_fixes = gps_tracker.totalFixes();
     uint32_t used_bytes  = (uint32_t)gps_tracker.usedBytes();
     // Header layout: [0]resp [1..2]total_chunks [3..6]total_fixes
-    //   [7..10]used_bytes [11]enabled [12..13]dist_m [14..15]hb_s
-    //   [16..17]returned [18]has_more   -> then chunk records
-    uint8_t enabled = _prefs.gps_log_enabled;
-    uint16_t dist   = _prefs.gps_log_dist_m;
-    uint16_t hb     = _prefs.gps_log_heartbeat_s;
+    //   [7..10]used_bytes [11]flags [12..13]dist_m [14..15]stat_hb_s
+    //   [16..17]move_hb_s [18]move_speed_kph [19..20]returned [21]has_more
+    //   -> then chunk records
+    // flags: bit0 = enabled, bit1 = state (0=STATIONARY, 1=MOVING)
+    uint8_t flags = (_prefs.gps_log_enabled ? 0x01 : 0)
+                  | ((gps_tracker.state() == GpsTracker::State::MOVING) ? 0x02 : 0);
+    uint16_t dist    = _prefs.gps_log_dist_m;
+    uint16_t stat_hb = _prefs.gps_log_stat_hb_s;
+    uint16_t move_hb = _prefs.gps_log_move_hb_s;
+    uint8_t  move_sp = _prefs.gps_log_move_speed_kph;
     uint8_t has_more = (start_idx + returned < total) ? 1 : 0;
     out_frame[0] = RESP_CODE_GPS_TRACK_LIST;
     memcpy(&out_frame[1],  &total,        2);
     memcpy(&out_frame[3],  &total_fixes,  4);
     memcpy(&out_frame[7],  &used_bytes,   4);
-    out_frame[11] = enabled;
+    out_frame[11] = flags;
     memcpy(&out_frame[12], &dist,         2);
-    memcpy(&out_frame[14], &hb,           2);
-    memcpy(&out_frame[16], &returned,     2);
-    out_frame[18] = has_more;
+    memcpy(&out_frame[14], &stat_hb,      2);
+    memcpy(&out_frame[16], &move_hb,      2);
+    out_frame[18] = move_sp;
+    memcpy(&out_frame[19], &returned,     2);
+    out_frame[21] = has_more;
     if (returned) memcpy(&out_frame[HDR], tmp, returned * IDX_SIZE);
     _serial->writeFrame(out_frame, HDR + returned * IDX_SIZE);
   } else if (cmd_frame[0] == CMD_GPS_TRACK_DOWNLOAD_CHUNK && len >= 9) {

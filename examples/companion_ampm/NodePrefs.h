@@ -38,7 +38,16 @@ struct NodePrefs {  // persisted to file
   // reads them at the tail; a shorter old file leaves whatever defaults were
   // set by resetPrefs() intact (file.read on EOF returns 0 and doesn't touch
   // the destination). Do not reorder — append only.
-  uint8_t  gps_log_enabled;        // 0=off, 1=on. Master toggle for GPS track logging.
-  uint16_t gps_log_dist_m;         // Min metres moved to trigger a fix write (10 default).
-  uint16_t gps_log_heartbeat_s;    // Max seconds between fixes when stationary (1800 default).
+  //
+  // Two-state cadence: STATIONARY samples every gps_log_stat_hb_s; a fix is
+  // written only if the position has moved gps_log_dist_m from the last
+  // logged fix. When reported speed >= gps_log_move_speed_kph the tracker
+  // enters MOVING and samples every gps_log_move_hb_s; the same distance
+  // filter applies. MOVING returns to STATIONARY after speed has stayed
+  // below the threshold for gps_log_stat_hb_s. See GpsTracker.
+  uint8_t  gps_log_enabled;        // 0=off, 1=on. Master toggle.
+  uint16_t gps_log_dist_m;         // Distance filter, applied in both modes (25 default).
+  uint16_t gps_log_stat_hb_s;      // Stationary heartbeat seconds (300 default).
+  uint16_t gps_log_move_hb_s;      // Moving heartbeat seconds (15 default).
+  uint8_t  gps_log_move_speed_kph; // Speed at/above which we switch to MOVING (5 default).
 };

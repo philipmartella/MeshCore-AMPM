@@ -3,22 +3,37 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// GPS track logger — always-on ring stored on SPIFFS under /gps/.
+class LocationProvider;
+
+// GPS track logger — two-state adaptive cadence stored on SPIFFS under /gps/.
+//
+// STATIONARY (default at boot): sample every stat_hb_s seconds.
+// MOVING: sample every move_hb_s seconds.
+//
+// In either mode, a fix is written only if the position has moved dist_m from
+// the last logged position — GPS jitter under that threshold is filtered.
+// State transitions are driven by the GPS-reported speed:
+//   STATIONARY -> MOVING when speed >= move_speed_kph on any tick.
+//   MOVING     -> STATIONARY when speed < move_speed_kph continuously for
+//                 stat_hb_s seconds (checked only at move_hb_s ticks).
+//
+// Fixes with implausible timestamps (RTC not yet synced, or non-monotonic)
+// are dropped. This prevents the pre-sync noise that dominated pre-refactor
+// tracks and stops chunks from mixing wall-clock jumps.
+//
 // Fixes are appended to a current 32 KB chunk; when full, the chunk is sealed
 // and a new one opened. When storage headroom drops below RING_MIN_FREE_PCT
 // the oldest sealed chunk is deleted. All state is persisted; safe to reboot.
 //
-// Trigger: on each valid GPS fix passed via onFix(), a new record is written
-// only if EITHER the moved distance since last logged fix is >= dist_m
-// OR the elapsed wall-clock time is >= heartbeat_s. This throws away noise
-// while parked (distance filter) yet keeps a slow-drift heartbeat.
-//
 // Config lives in NodePrefs (gps_log_enabled / gps_log_dist_m /
-// gps_log_heartbeat_s). Set via the companion protocol's SET_SETTING frames;
-// call setConfig() whenever prefs change so the tracker picks up new values.
+// gps_log_stat_hb_s / gps_log_move_hb_s / gps_log_move_speed_kph). Set via
+// the companion protocol's SET_SETTING frames; call setConfig() whenever
+// prefs change so the tracker picks up new values.
 
 class GpsTracker {
 public:
+  enum class State : uint8_t { STATIONARY = 0, MOVING = 1 };
+
   // 16 B packed on-disk record. Keep in sync with the file format if edited.
   struct __attribute__((packed)) Fix {
     uint32_t ts_epoch;      // Unix seconds
@@ -41,48 +56,57 @@ public:
   static_assert(sizeof(ChunkIndex) == 16, "ChunkIndex must remain 16 bytes");
 
   void begin();
-  void setConfig(uint8_t enabled, uint16_t dist_m, uint16_t heartbeat_s);
+  void setConfig(uint8_t enabled,
+                 uint16_t dist_m,
+                 uint16_t stat_hb_s,
+                 uint16_t move_hb_s,
+                 uint8_t  move_speed_kph);
 
-  // Feed a valid GPS fix. Called from the main loop when the location
-  // provider reports isValid(). Rate-limited internally by the trigger.
-  void onFix(uint32_t ts_epoch, double lat, double lon,
-             uint8_t speed_kph, uint16_t course_deg);
+  // Called from the main loop (typically at 1 Hz). The tracker internally
+  // throttles to the current mode's heartbeat, so calling more often is
+  // cheap. `now_ms` = millis(), `ts_epoch` = RTC epoch (may be 0 pre-sync),
+  // `loc` = the shared LocationProvider (may be null / no fix — handled).
+  void tick(uint32_t now_ms, uint32_t ts_epoch, LocationProvider* loc);
 
   // Read-only accessors for status / diagnostics.
   uint32_t totalFixes() const { return _total_fixes; }
   uint16_t chunkCount() const { return _chunk_count; }
-  size_t   usedBytes() const;
+  size_t   usedBytes()  const;
+  State    state()      const { return _state; }
 
-  // Snapshot up to max_count index entries starting at start_idx; returns count copied.
   uint16_t copyIndex(uint16_t start_idx, uint16_t max_count, ChunkIndex* out) const;
-
-  // Read up to max_bytes from the chunk with matching id, starting at byte offset.
-  // Returns bytes read (0 on missing chunk or read past end). Safe against
-  // concurrent writer since the current chunk is opened in append mode elsewhere.
   uint32_t readChunkBytes(uint32_t chunk_id, uint32_t offset,
                           uint8_t* out, uint32_t max_bytes) const;
-
-  // Wipe all chunks + index and reset in-memory state. Preserves configuration.
   void clearAll();
 
 private:
   static constexpr uint32_t CHUNK_BYTES        = 32 * 1024;
   static constexpr uint32_t FIXES_PER_CHUNK    = CHUNK_BYTES / sizeof(Fix); // 2048
-  static constexpr uint8_t  RING_MIN_FREE_PCT  = 15;  // trim when free% < this
-  static constexpr uint16_t MAX_CHUNKS         = 256; // hard cap on in-memory index
+  static constexpr uint8_t  RING_MIN_FREE_PCT  = 15;   // trim when free% < this
+  static constexpr uint16_t MAX_CHUNKS         = 256;  // hard cap on in-memory index
+  // Refuse fixes whose RTC epoch predates this — RTC clearly not yet synced.
+  // 2025-01-01T00:00:00Z. Any real MeshCore GPS deployment will be after.
+  static constexpr uint32_t RTC_MIN_EPOCH      = 1735689600UL;
 
-  uint8_t  _enabled       = 0;
-  uint16_t _dist_m        = 10;
-  uint16_t _heartbeat_s   = 1800;
+  // Config (mirrored from NodePrefs via setConfig).
+  uint8_t  _enabled        = 0;
+  uint16_t _dist_m         = 25;
+  uint16_t _stat_hb_s      = 300;
+  uint16_t _move_hb_s      = 15;
+  uint8_t  _move_speed_kph = 5;
 
-  bool     _last_fix_set  = false;
-  uint32_t _last_fix_ts   = 0;
-  double   _last_lat      = 0;
-  double   _last_lon      = 0;
+  // Runtime state.
+  State    _state          = State::STATIONARY;
+  uint32_t _next_sample_ms = 0;      // millis() gate for the next tick
+  uint32_t _slow_since_ms  = 0;      // 0 = not slow; else millis when slow began
+  bool     _last_logged_set = false;
+  uint32_t _last_logged_ts = 0;
+  double   _last_lat       = 0;
+  double   _last_lon       = 0;
 
   ChunkIndex _index[MAX_CHUNKS];
-  uint16_t   _chunk_count = 0;   // number of entries in _index[]
-  uint32_t   _next_chunk_id = 1; // monotonic
+  uint16_t   _chunk_count = 0;
+  uint32_t   _next_chunk_id = 1;
   uint32_t   _total_fixes = 0;
 
   void loadIndex();
