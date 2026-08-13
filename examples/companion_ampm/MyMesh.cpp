@@ -2109,9 +2109,9 @@ void MyMesh::handleCmdFrame(size_t len) {
     }
 #ifdef ESP32
   } else if (cmd_frame[0] == CMD_FLOCKYOU_ENABLE) {
-    // Start with PreferBT — the command arrived via BLE, so BLE is up.
+    // Start with PREFER_BT — the command arrived via BLE, so BLE is up.
     // UITask's coex poller will refine if BLE state changes later.
-    FlockYouScanner::CoexBias bias = FlockYouScanner::CoexBias::PreferBT;
+    FlockYouScanner::CoexBias bias = FlockYouScanner::CoexBias::PREFER_BT;
     if (FlockYouScanner::start(&onFlockYouDetection, bias)) {
 #ifdef DISPLAY_CLASS
       ui_task.notedFlockCoexBias(bias);

@@ -70,7 +70,7 @@ class UITask : public AbstractUITask {
 #ifdef ESP32
   // Last coex bias we pushed to the FlockYou scanner. Polled from loop();
   // pushed to the scanner on any transition.
-  FlockYouScanner::CoexBias _flock_coex_bias = FlockYouScanner::CoexBias::PreferBT;
+  FlockYouScanner::CoexBias _flock_coex_bias = FlockYouScanner::CoexBias::PREFER_BT;
 #endif
 
 #ifdef PIN_USER_BTN_ANA

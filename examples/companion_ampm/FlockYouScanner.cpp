@@ -1,6 +1,7 @@
 #include "FlockYouScanner.h"
 
 #include <Arduino.h>
+#include <MeshCore.h>
 #include <SPIFFS.h>
 #include <WiFi.h>
 #include <cstring>
@@ -101,7 +102,7 @@ static bool writeSessionFile()
 {
     File f = SPIFFS.open(SESSION_FILE_PATH, "w");
     if (!f) {
-        Serial.println("[flockyou] session save FAIL (open)");
+        MESH_DEBUG_PRINTLN("[flockyou] session save FAIL (open)");
         return false;
     }
     uint16_t count = (uint16_t)detTableCount;
@@ -114,7 +115,7 @@ static bool writeSessionFile()
     }
     f.close();
     if (!ok) {
-        Serial.println("[flockyou] session save FAIL (write) - removing torn file");
+        MESH_DEBUG_PRINTLN("[flockyou] session save FAIL (write) - removing torn file");
         SPIFFS.remove(SESSION_FILE_PATH);
         return false;
     }
@@ -619,11 +620,11 @@ static void drainAlerts(uint32_t now)
 
 // Shadow of the last applied coex bias so getCoexBias() has something to
 // return without touching the ESP-IDF coex API (which has no public getter).
-static CoexBias currentBias = CoexBias::PreferBT;
+static CoexBias currentBias = CoexBias::PREFER_BT;
 
 static esp_coex_prefer_t coexBiasToPref(CoexBias b)
 {
-    return b == CoexBias::PreferBT ? ESP_COEX_PREFER_BT : ESP_COEX_PREFER_WIFI;
+    return b == CoexBias::PREFER_BT ? ESP_COEX_PREFER_BT : ESP_COEX_PREFER_WIFI;
 }
 
 bool start(DetectionSink cb, CoexBias initial_bias)
@@ -661,14 +662,14 @@ bool start(DetectionSink cb, CoexBias initial_bias)
         cfg.rx_mgmt_buf_num    = 5;
         esp_err_t e_init = esp_wifi_init(&cfg);
         if (e_init != ESP_OK) {
-            Serial.printf("[flockyou] esp_wifi_init FAIL 0x%x\n", (unsigned)e_init);
+            MESH_DEBUG_PRINTLN("[flockyou] esp_wifi_init FAIL 0x%x", (unsigned)e_init);
             return false;
         }
         esp_wifi_set_storage(WIFI_STORAGE_RAM);
         esp_wifi_set_mode(WIFI_MODE_NULL);
         esp_err_t e_start = esp_wifi_start();
         if (e_start != ESP_OK) {
-            Serial.printf("[flockyou] esp_wifi_start FAIL 0x%x\n", (unsigned)e_start);
+            MESH_DEBUG_PRINTLN("[flockyou] esp_wifi_start FAIL 0x%x", (unsigned)e_start);
             esp_wifi_deinit();
             return false;
         }
@@ -685,7 +686,7 @@ bool start(DetectionSink cb, CoexBias initial_bias)
     esp_wifi_set_promiscuous_rx_cb(&sniffCb);
     esp_err_t e_prom = esp_wifi_set_promiscuous(true);
     if (e_prom != ESP_OK) {
-        Serial.printf("[flockyou] set_promiscuous FAIL 0x%x\n", (unsigned)e_prom);
+        MESH_DEBUG_PRINTLN("[flockyou] set_promiscuous FAIL 0x%x", (unsigned)e_prom);
         return false;
     }
 
@@ -767,7 +768,7 @@ bool loadPersisted()
     // (or is corrupt on retry) we'd lose the in-memory table we already
     // populated. Guard makes that impossible.
     if (loadPersistedCalled) {
-        Serial.println("[flockyou] loadPersisted called twice - ignored");
+        MESH_DEBUG_PRINTLN("[flockyou] loadPersisted called twice - ignored");
         return false;
     }
     loadPersistedCalled = true;
@@ -802,7 +803,7 @@ bool loadPersisted()
     }
     f.close();
     sessionDirty = false;
-    Serial.printf("[flockyou] loaded %d persisted detections\n", detTableCount);
+    MESH_DEBUG_PRINTLN("[flockyou] loaded %d persisted detections", detTableCount);
     return true;
 }
 

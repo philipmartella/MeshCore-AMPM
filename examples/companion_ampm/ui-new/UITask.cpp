@@ -676,8 +676,8 @@ public:
         _task->showAlert("FlockYou: OFF", 800);
       } else {
         FlockYouScanner::CoexBias bias = _task->isSerialEnabled()
-            ? FlockYouScanner::CoexBias::PreferBT
-            : FlockYouScanner::CoexBias::PreferWifi;
+            ? FlockYouScanner::CoexBias::PREFER_BT
+            : FlockYouScanner::CoexBias::PREFER_WIFI;
         if (FlockYouScanner::start(&onFlockYouDetection, bias)) {
           _task->notedFlockCoexBias(bias);   // seed poller so we don't re-set on first tick
           _task->notify(UIEventType::ack);
@@ -1118,8 +1118,8 @@ void UITask::loop() {
   // transition. Only matters while scanner is running.
   if (FlockYouScanner::isRunning()) {
     FlockYouScanner::CoexBias bias = isSerialEnabled()
-        ? FlockYouScanner::CoexBias::PreferBT
-        : FlockYouScanner::CoexBias::PreferWifi;
+        ? FlockYouScanner::CoexBias::PREFER_BT
+        : FlockYouScanner::CoexBias::PREFER_WIFI;
     if (bias != _flock_coex_bias) {
       FlockYouScanner::setCoexBias(bias);
       _flock_coex_bias = bias;
